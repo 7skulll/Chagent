@@ -1,93 +1,90 @@
 # Chagent
 
-**轻量、可审计、高效率的本地工程 Agent** —— 宿主直读 + Docker 常驻容器执行 + PostgreSQL 全链路持久化 + 内置自主评测平台。
+轻量、可审计、面向工程任务的本地 Agent 系统：宿主机直接读写与静态检查、每工作区独立 Docker 容器常驻执行、PostgreSQL 全链路持久化、本机多账户隔离与内置自主评测平台。
 
-## 核心特点
+## 核心能力（以当前代码为准）
 
-- **宿主直读 + Docker 常驻执行**：文件读写、代码搜索与静态检查在宿主机直接运行（毫秒级）；命令、构建、测试与建站服务在每工作区独立 Docker 容器内的常驻守护进程（`command_daemon`）中执行，兼顾安全边界与极低命令开销（~6ms 热调度）。
-- **可检查、可恢复的全链路持久化**：PostgreSQL 记录完整对话历史、模型请求、工具调用、上下文快照、长期记忆与事件流；支持多账户本机个人空间隔离。
-- **高效上下文与缓存**：固定前缀 `SECTION_ORDER`、Anthropic 显式 `cache_control` 断点、OpenAI `prompt_cache_key`、投机/后置压缩与大输出产物化。
-- **Web 工作台 + 自主评测平台**：
-  - 主工作台（默认 `http://127.0.0.1:8765`）：流式对话、右侧多标签文件编辑器、草稿恢复与冲突检测、分级写入/执行审批、一键建站交付、用户技能管理（`/skills`）。
-  - 评测平台（默认 `http://127.0.0.1:8766`）：冻结用例、两臂对照实验、容器独立判分、Terminal-Bench 接入与费用门禁。
+- **统一工具面与零摩擦编辑（M1 已实现）**：内置文件读写、搜索、多文件编辑/补丁、命令执行、测试运行、建站管理（`site`）与技能读取；服务端自动按 `(run, path)` 追踪文件 SHA-256 乐观锁，写后在 300ms 软预算内运行语法与致命 lint 检查（仅反馈、不阻断落盘）。
+- **宿主直读 + Docker 常驻执行（P0 已实现）**：文件读写、搜索与静态检查在宿主机直接执行；项目命令与测试在每工作区独立 Docker 容器内的常驻守护进程（`command_daemon.py`）中执行。若守护进程**启动或握手失败**，自动回退一次性监督器（`command_worker.py`）；若命令**已开始执行后断开**，绝不静默重跑，而是进入清理确认或 `cleanup_pending`。站点服务（`site`）通过独立 `docker exec --detach` 路径运行。
+- **可检查上下文与 Prompt Caching（P0 已实现）**：固定系统前缀、虚拟 `/workspace` 出口路径保护、Anthropic 显式 `cache_control` 断点、OpenAI `prompt_cache_key`、投机与后置上下文压缩、长期记忆。
+- **本机多账户隔离与 Web 工作台**：所有正式 Web 入口（含宿主主控、离线演示、Compose）均经过本机账户运行时，各账户拥有独立 PostgreSQL schema（`chagent_user_<uuid>`）与个人工作区（`data/<uuid>/workspace/`），并禁用任意宿主目录访问与宿主原生命令执行。
+- **内置自主评测平台（`eval/`）**：面向管理员的本地评测 Web 入口，支持冻结用例、两臂对照实验、容器独立判分、费用门禁与 Terminal-Bench 桥接。
 
-## 快速开始
+## 快速启动与首次部署
 
-### 1. 环境准备
+### 前置依赖
 
-需要 Python 3.11+、`uv`、本机 PostgreSQL 和 Docker 运行时。
+- Python 3.11+ 与 `uv`
+- Docker 运行时（工作区容器执行；使用宿主主控脚本时也用于启动 Compose PostgreSQL）
+- 本机 PostgreSQL（仅离线演示、直连本机库或单独运行数据库集成测试时需要）
+
+### 1. 安装依赖与准备 `.env`
 
 ```sh
 uv sync
-cp -n .env.example .env          # 填写模型供应商 API Key 与随机 CHAGENT_DB_PASSWORD
-createdb chagent                 # 首次创建数据库
+cp -n .env.example .env
+```
 
-# 构建工作区执行镜像（只需构建一次）
+在 `.env` 中配置必填项：
+
+1. **模型供应商密钥**（任选其一，详见 [模型配置](docs/configuration/models.md)）：
+   - `OPENAI_API_KEY` / `DEEPSEEK_API_KEY` / `ANTHROPIC_API_KEY` / `DASHSCOPE_API_KEY`
+   - 若同时配置多把密钥，必须显式设置 `CHAGENT_PROVIDER`。
+2. **Compose 必填变量**（使用 `start-host-controller.command` 或 `docker compose` 时必填）：
+   - `CHAGENT_DB_PASSWORD`：随机强密码（`python3 -c 'import secrets; print(secrets.token_urlsafe(36))'`）。
+   - `CHAGENT_WORKSPACES`：本机已存在的绝对目录路径（`compose.yaml` 在解析阶段强制校验，即使仅执行 `docker compose up -d db` 也必须提供）。
+
+### 2. 构建工作区执行镜像
+
+```sh
 docker build -t chagent:local .
 # 若本机 BuildKit 报权限错误，改用：
 # DOCKER_BUILDKIT=0 docker build -t chagent:local .
 ```
 
-### 2. 启动入口
+### 3. 启动入口
 
-```sh
-# 主工作台（宿主主控 + 每工作区 Docker 容器）
-./scripts/start-host-controller.command '/绝对路径/用户工作区'
+| 场景 | 启动命令 | 默认端口 | 数据库来源 |
+| :--- | :--- | :--- | :--- |
+| **宿主主控（推荐正式入口）** | `./scripts/start-host-controller.command '/绝对路径/起始目录'` | `127.0.0.1:8765` | Compose PostgreSQL（`127.0.0.1:5433/chagent`） |
+| **离线诊断演示（不调模型）** | 首次 `createdb chagent`，后运行 `PYTHONPATH=src uv run --env-file .env ./scripts/start.command --demo` | `127.0.0.1:8765` | 本机 PostgreSQL（`CHAGENT_DATABASE_URL`） |
+| **自主评测平台（需管理员）** | `./scripts/start-eval-platform.command` | `127.0.0.1:8766` | 优先 `CHAGENT_EVAL_DATABASE_URL`，未设时回退 `CHAGENT_DATABASE_URL`（使用独立 `chagent_eval_<uuid>` schema） |
+| **纯容器化入口（历史兼容）** | `docker compose up --build` | `127.0.0.1:8765` / `8080` | Compose PostgreSQL（`db:5432/chagent`） |
 
-# 离线诊断演示（不调用真实模型）
-uv run --env-file .env ./scripts/start.command --demo
+> 若需让评测平台连接同一套 Compose PostgreSQL，请在 `.env` 中设置 `CHAGENT_EVAL_DATABASE_URL`（或 `CHAGENT_DATABASE_URL`）为 `postgresql://chagent:<CHAGENT_DB_PASSWORD>@127.0.0.1:5433/chagent`。
 
-# Agent 自主评测平台（需管理员账户登录）
-./scripts/start-eval-platform.command
+### 4. 首次登录、管理员配置与工作区准备
 
-# 查看解析后的模型配置（不脱敏泄露 Key，不发起请求）
-uv run --env-file .env python -m chagent.config show
-```
+1. **账户存储目录**：默认位于 `~/Library/Application Support/Chagent/accounts/`（权限 `0700`），可通过环境变量 `CHAGENT_ACCOUNT_DIR` 覆盖为其他本机私有目录（不能为符号链接）。
+2. **首次注册与管理员初始化**：
+   - 首次启动会自动在账户目录生成权限 `0600` 的一次性 `setup-code` 文件（默认 `~/Library/Application Support/Chagent/accounts/setup-code`）。
+   - 打开 `http://127.0.0.1:8765` 完成注册（用户名 3–32 位，密码 12–256 位）；普通注册创建普通用户，在管理员配置入口输入 `setup-code` 文件内容即可将账户升级为管理员。
+   - **权限差异**：普通账户仅可访问自己的个人工作区、会话、记忆与用户技能；仅管理员可登录评测平台（`:8766`）、管理其他账户角色或停用账户（不能停用或降级最后一位管理员）。管理员同样不具备跨账户读取他人工作区或会话的接口权限。
+3. **个人工作区与导入已有项目**：
+   - 每个账户的允许访问根固定在 `<账户目录>/data/<用户UUID>/workspace/`（页面工作区弹窗仅浏览该目录树，并支持「新建并打开」子目录）。
+   - 若要让 Agent 处理宿主机已有项目（如 `~/Desktop/my-app`），请将项目复制或克隆到当前账户的 `data/<用户UUID>/workspace/` 下再在页面打开。
+4. **首次模型与 Docker 能力自检**：
+   - 运行 `PYTHONPATH=src uv run --env-file .env python -m chagent.config show` 核对最终解析的供应商、模型与密钥来源（不打印密钥、不发网络请求）。
+   - 登录后在工作区界面确认输入框上方未提示“代码执行不可用”；若此前未建镜像，建好 `chagent:local` 后点击页面「重新检查」（或 `POST /api/isolation/check`）即可原地恢复，无需重启主控。
 
-可选文档解析依赖（PDF / Word / Excel）：
+### 5. 常见启动报错
 
-```sh
-uv sync --extra documents
-```
-
-## 测试与基准
-
-```sh
-# 单元测试（项目未做 editable 安装，需带 PYTHONPATH=src；env -u NODE_OPTIONS 避免代理 shim 干扰）
-env -u NODE_OPTIONS NO_PROXY=127.0.0.1,localhost PYTHONPATH=src \
-  .venv/bin/python -m unittest discover -s tests -q
-
-# 带 PostgreSQL 的完整回归
-env -u NODE_OPTIONS NO_PROXY=127.0.0.1,localhost CHAGENT_TEST_DATABASE_URL=postgresql:///chagent \
-  PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -q
-
-# Docker 容器专项验证
-env -u NODE_OPTIONS CHAGENT_TEST_DOCKER=1 CHAGENT_TEST_DATABASE_URL=postgresql:///chagent \
-  PYTHONPATH=src:.:tests .venv/bin/python -m unittest test_task_runner test_container_trial -q
-
-# Agent 主循环离线性能基准
-PYTHONPATH=src .venv/bin/python scripts/benchmark_agent_loop.py --read-files
-```
-
-## 目录结构
-
-```text
-src/chagent/
-├── agent/        # Agent 主循环、预算、流式写入、进度与工作计划
-├── context/      # 上下文构建、投影、截断、选择与压缩
-├── hostexec/     # 容器常驻守护进程 (command_daemon)、宿主机客户端、任务环境
-├── models/       # OpenAI / Anthropic 适配、Prompt Caching、出口路径保护
-├── tools/        # 文件/搜索/补丁/命令/测试/建站/网页/技能工具与审批调度器
-├── memory/       # 长期记忆与异步提取
-├── storage/      # PostgreSQL 仓库、迁移与事件缓冲
-├── users/        # 本机多账户与租户隔离
-└── web/          # FastAPI 接口与前端静态页
-eval/             # 自主测试平台、两臂回归、容器判分、Terminal-Bench 桥接
-docs/             # 架构文档与运维参考
-tests/            # 1600+ 单元测试与集成测试
-```
+- **`Set CHAGENT_WORKSPACES to an existing absolute directory`**：`.env` 缺少 `CHAGENT_WORKSPACES` 或目录不存在。
+- **`CHAGENT_DB_PASSWORD is required for Compose database`**：`.env` 未设置 `CHAGENT_DB_PASSWORD`。
+- **`Account directory must be owner-only (0700)`**：执行 `chmod 700` 修正 `CHAGENT_ACCOUNT_DIR` 权限。
+- **前端测试或本地回环请求异常**：宿主若注入了 `NODE_OPTIONS` 或代理变量，测试时加上 `env -u NODE_OPTIONS NO_PROXY=127.0.0.1,localhost`。
 
 ## 文档导航
 
-- **[项目架构与演进蓝图](docs/ARCHITECTURE.md)**：系统架构、安全边界、P0 已交付优化与 M1–M4 路线图（核心必读）
-- **[文档索引](docs/README.md)**：运维、模型配置、数据库、宿主执行与评测参考索引
+| 文档 | 内容 |
+| :--- | :--- |
+| [docs/README.md](docs/README.md) | 文档总目录与维护约定 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 当前真实系统架构、数据流、执行边界与实现状态 |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | M2–M4 开发路线图、任务规格与量化验收指标体系 |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | 开发环境、安装机制、核心模块职责与工程规范 |
+| [docs/TESTING.md](docs/TESTING.md) | 测试分层、回归命令、四类性能基准与验收口径 |
+| [docs/EVALUATION.md](docs/EVALUATION.md) | 自主评测平台、实验协议、判分规则与费用门禁 |
+| [docs/configuration/models.md](docs/configuration/models.md) | 模型供应商预设、预算、超时与环境变量优先级 |
+| [docs/configuration/database.md](docs/configuration/database.md) | PostgreSQL 配置、30 项迁移清单与多账户 schema 隔离 |
+| [docs/execution/host-controller.md](docs/execution/host-controller.md) | 宿主主控、Docker 执行边界、常驻守护进程与多账户限制 |
+| [docs/benchmarks/terminal-bench.md](docs/benchmarks/terminal-bench.md) | Terminal-Bench / Harbor 接入架构与当前状态 |
