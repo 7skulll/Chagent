@@ -15,6 +15,7 @@ web work and development code enable file writes independently of per-call appro
 face at construction; it is not a runtime permission the model can argue with.
 """
 
+from chagent.context.repo_map import RepoMapTool
 from chagent.domain.sessions import validate_mode
 from chagent.storage.artifacts import ArtifactRepository
 from chagent.tools.command import ExecCommandTool
@@ -80,7 +81,8 @@ def create_builtin_registry(*, mode: str, allow_host_commands: bool = False,
                             native_host_exec: bool = False,
                             defer_tools: bool = False,
                             history_tools: bool = True,
-                            include_skills: bool = True) -> ToolRegistry:
+                            include_skills: bool = True,
+                            include_repo_map: bool = False) -> ToolRegistry:
     """One tool face. ``mode`` is required so no call site gets a face by accident.
 
     The second layer (``ToolExecutor``) is the registry itself: an executor built
@@ -95,6 +97,8 @@ def create_builtin_registry(*, mode: str, allow_host_commands: bool = False,
     registry = ToolRegistry()
     # Reads exist in both modes: they are what every session is for.
     tools = [ListDirTool(), ReadFileTool(), GlobTool(), GrepTool()]
+    if include_repo_map:
+        tools.append(RepoMapTool())
     if include_skills:
         tools.append(ReadSkillTool())
     # Writes do too, unless this caller is one that cannot supervise them.

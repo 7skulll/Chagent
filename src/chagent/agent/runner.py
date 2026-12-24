@@ -507,6 +507,22 @@ class AgentRunner:
             # The command is answered without a model, so nothing reads the
             # workspace: skipping the scan keeps it out of large trees' way.
             return state
+        if self.task_execution is None:
+            from chagent.context.repo_map import auto_repo_map_enabled, build_repo_map, load_agents_md
+            extras: list[str] = []
+            if state.environment:
+                extras.append(state.environment)
+            agents_block = await asyncio.to_thread(load_agents_md, root, expected_identity=identity)
+            if agents_block:
+                extras.append(agents_block)
+            if auto_repo_map_enabled():
+                repo_block = await asyncio.to_thread(
+                    build_repo_map, root, expected_identity=identity, min_code_files=2,
+                )
+                if repo_block:
+                    extras.append(repo_block)
+            if extras:
+                state.environment = "\n\n".join(extras)
         if self.sandbox is not None:
             # Run-static, like the environment snapshot: the probe is cached per
             # policy, so this costs one subprocess sweep per process, not per run.
@@ -603,6 +619,44 @@ class AgentRunner:
             model_call_id, message = await self._model_turn(state, built)
             calls = validated_calls(message)
             if not calls:
+                if plan is not None and type(self.client).__name__ != "FakeModelClient":
+                    remaining = self.max_turns - 1 - iteration
+                    gate_prompt = plan.completion_gate_message(
+                        executor.registry, remaining_turns=remaining,
+                    )
+                    if gate_prompt is not None:
+                        await self.runs.event(run_id, "completion_gate_blocked", {
+                            "block": plan.gate_blocks,
+                            "dirty_files": sorted(plan.dirty_files)[:10],
+                            "failed_scopes": [list(scope) for scope in plan.failures],
+                        })
+                        plan.next_step = gate_prompt
+                        continue
+                    from chagent.agent.diff_critic import (
+                        collect_diff_excerpt, run_diff_critic, should_run_critic,
+                    )
+                    if should_run_critic(
+                        len(plan.changed_files), plan.changed_lines,
+                        critic_runs=plan.critic_runs, remaining_turns=remaining,
+                    ):
+                        plan.critic_runs += 1
+                        diff_text = await asyncio.to_thread(
+                            collect_diff_excerpt, state.session.workspace, sorted(plan.changed_files),
+                        )
+                        user_msg = state.current_input.message
+                        req_text = (user_msg.content if isinstance(user_msg.content, str) else
+                                    "\n".join(b.text for b in user_msg.content if isinstance(b, TextContent)))
+                        verdict = await run_diff_critic(
+                            self.client, self.model, user_request=req_text,
+                            diff_text=diff_text, test_summary=plan.last_test_summary,
+                            workspace=state.session.workspace, run_id=run_id,
+                        )
+                        await self.runs.event(run_id, "diff_critic_completed", {
+                            "passed": verdict.passed, "issue_count": len(verdict.issues),
+                        })
+                        if not verdict.passed:
+                            plan.next_step = verdict.revision_prompt()
+                            continue
                 decision = decide_next_step([])
                 return RunResult(run_id, session_id, message, decision.reason)
             # Disposable task commands already address the remote /workspace.

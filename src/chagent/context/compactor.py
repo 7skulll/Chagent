@@ -19,10 +19,9 @@ from chagent.storage.summaries import SummaryRepository
 from chagent.domain.artifacts import artifact_text
 
 
-#: Bumped when the checkpoint's shape changes, not only its prompt: v4 adds the
-#: host-authored user-quote block, so a reader can tell what a summary contains
-#: without parsing it.
-PROMPT_VERSION = "session-summary-v4"
+#: Bumped when the checkpoint's shape changes, not only its prompt: v5 adds the
+#: host-authored live working-set block (failing traceback + modified files).
+PROMPT_VERSION = "session-summary-v5"
 
 #: Which implementation produced a checkpoint. Recorded on every compaction event
 #: so the two can be compared after the fact without reading the summary row.
@@ -91,6 +90,14 @@ RETAINED_MARKER = "\n\n" + RETAINED_HEADER + "\n\n"
 RETAINED_PER_RESULT_CHARS = 800
 RETAINED_TOTAL_CHARS = 1600
 
+# Live working set: structured high-value engineering state (latest failing
+# test/command traceback and modified file list) packed ahead of ordinary tool
+# output so compaction never erases active debugging evidence.
+WORKING_SET_HEADER = "Live working set retained verbatim (not summarized):"
+WORKING_SET_MARKER = "\n\n" + WORKING_SET_HEADER + "\n\n"
+FAILURE_TRACEBACK_CHARS = 4000
+_EXPLORATION_TOOLS = frozenset({"list_dir", "glob", "grep"})
+
 # The user's own words are the one part of a checkpoint the summarizer must not
 # touch: a constraint restated by a model is a claim about what the model read,
 # not evidence of what was asked. They are quoted by the host, carried forward
@@ -147,6 +154,7 @@ def fresh_window_content(turns: list[list[StoredMessage]], limit: int, counter,
         parts.append("User requests from those turns, quoted and possibly truncated:\n"
                      + "\n".join(f"- {text}" for text in kept))
     content = "\n\n".join(parts)
+    content = working_set_block(content, working_set_parts(turns), counter, limit)
     evidence = retained_outputs(turns, retained)
     if evidence:
         candidate = content + RETAINED_MARKER + evidence
@@ -161,33 +169,119 @@ class CompactionError(ValueError):
     pass
 
 
+def working_set_parts(turns: list[list[StoredMessage]]) -> list[str]:
+    """Extract high-priority engineering state: failing traceback, then modified files."""
+    flat = [item for turn in turns for item in turn]
+    call_args: dict[str, dict] = {}
+    for item in flat:
+        if isinstance(item.message, AssistantMessage):
+            for block in item.message.content:
+                if isinstance(block, ToolCall):
+                    call_args[block.id] = block.arguments
+
+    parts: list[str] = []
+    # Priority 1: newest failing test/command output (up to 4000 chars, tail-preserving).
+    for item in reversed(flat):
+        message = item.message
+        if (not isinstance(message, ToolResultMessage) or not message.is_error
+                or message.artifact is not None
+                or message.tool_name not in {"run_tests", "exec_command"}):
+            continue
+        text = "\n".join(block.text for block in message.content if isinstance(block, TextContent)).strip()
+        if not text:
+            continue
+        if len(text) > FAILURE_TRACEBACK_CHARS:
+            text = "[earlier output omitted]\n" + text[-(FAILURE_TRACEBACK_CHARS - 25):]
+        parts.append(f"Latest failing verification ({message.tool_name}):\n{text}")
+        break
+
+    # Priority 2: distinct files modified in these turns.
+    modified: list[str] = []
+    seen: set[str] = set()
+    for item in flat:
+        message = item.message
+        if (not isinstance(message, ToolResultMessage) or message.is_error
+                or message.tool_name not in {"write_file", "edit_file", "apply_patch"}):
+            continue
+        details = message.details if isinstance(message.details, dict) else {}
+        paths: list[str] = []
+        if isinstance(details.get("files"), list):
+            paths.extend(f["path"] for f in details["files"] if isinstance(f, dict) and isinstance(f.get("path"), str))
+        elif isinstance(details.get("path"), str):
+            paths.append(details["path"])
+        elif isinstance(call_args.get(message.tool_call_id, {}).get("path"), str):
+            paths.append(call_args[message.tool_call_id]["path"])
+        for path in paths:
+            if path and path not in seen:
+                seen.add(path)
+                modified.append(path)
+                if len(modified) >= 20:
+                    break
+        if len(modified) >= 20:
+            break
+    if modified:
+        parts.append("Modified files:\n" + "\n".join(f"- {path}" for path in modified))
+    return parts
+
+
+def working_set_block(content: str, parts: list[str], counter, limit: int) -> str:
+    """Attach working-set items in priority order within the reserved summary budget."""
+    if not parts:
+        return content
+    kept: list[str] = []
+    for part in parts:
+        trial_parts = [*kept, part]
+        candidate = content + WORKING_SET_MARKER + "\n\n".join(trial_parts)
+        if counter.count([BasicContextBuilder.summary_message(candidate)]) <= limit:
+            kept = trial_parts
+            continue
+        # If a long traceback doesn't fit whole, try a shorter tail before dropping it.
+        if len(part) > 1200:
+            shortened = part[:60] + "\n[truncated to fit summary budget]\n" + part[-1000:]
+            trial_parts = [*kept, shortened]
+            candidate = content + WORKING_SET_MARKER + "\n\n".join(trial_parts)
+            if counter.count([BasicContextBuilder.summary_message(candidate)]) <= limit:
+                kept = trial_parts
+    if not kept:
+        return content
+    return content + WORKING_SET_MARKER + "\n\n".join(kept)
+
+
 def retained_outputs(turns: list[list[StoredMessage]], count: int) -> str:
-    """The newest ``count`` textual tool results, oldest first, as quoted evidence."""
+    """The newest ``count`` textual tool results, prioritizing non-exploration tools."""
     if count <= 0:
         return ""
-    picked: list[str] = []
-    total = 0
-    for item in reversed([item for turn in turns for item in turn]):
+    candidates: list[tuple[int, ToolResultMessage, str]] = []
+    for idx, item in enumerate(item for turn in turns for item in turn):
         message = item.message
         if not isinstance(message, ToolResultMessage) or message.artifact is not None:
             continue  # artifact-backed results stay paginated; they are already reproducible
         text = "\n".join(block.text for block in message.content if isinstance(block, TextContent)).strip()
         if not text:
             continue
+        candidates.append((idx, message, text))
+    # Prefer non-exploration results first, falling back to exploration results if slots remain.
+    ordered = (
+        [entry for entry in reversed(candidates) if entry[1].tool_name not in _EXPLORATION_TOOLS]
+        + [entry for entry in reversed(candidates) if entry[1].tool_name in _EXPLORATION_TOOLS]
+    )
+    picked: list[tuple[int, str]] = []
+    total = 0
+    for idx, message, text in ordered:
         if len(text) > RETAINED_PER_RESULT_CHARS:
             text = text[:RETAINED_PER_RESULT_CHARS] + "\n[excerpt; full result was summarized]"
         if total + len(text) > RETAINED_TOTAL_CHARS:
-            break
-        picked.append(f"[{message.tool_name}]\n{text}")
+            continue
+        picked.append((idx, f"[{message.tool_name}]\n{text}"))
         total += len(text)
         if len(picked) >= count:
             break
-    picked.reverse()
-    return "\n\n".join(picked)
+    picked.sort(key=lambda pair: pair[0])
+    return "\n\n".join(chunk for _, chunk in picked)
 
 
 def strip_retained(content: str) -> str:
-    """The summary text alone: no quoted requests, no retained tool output."""
+    """The summary text alone: no quoted requests, no working set, no retained tool output."""
     return split_evidence(content)[0]
 
 
@@ -202,9 +296,9 @@ def split_evidence(content: str) -> tuple[str, list[dict]]:
     body, quotes_text = content, ""
     if USER_QUOTES_MARKER in content:
         body, _, rest = content.partition(USER_QUOTES_MARKER)
-        quotes_text = rest.partition(RETAINED_MARKER)[0]
+        quotes_text = rest.partition(WORKING_SET_MARKER)[0].partition(RETAINED_MARKER)[0]
     else:
-        body = content.partition(RETAINED_MARKER)[0]
+        body = content.partition(WORKING_SET_MARKER)[0].partition(RETAINED_MARKER)[0]
     quotes: list[dict] = []
     if quotes_text.strip():
         try:
@@ -284,14 +378,15 @@ def retained_block(content: str, retained: str, counter, limit: int) -> str:
 
 
 def attach_evidence(content: str, requests: list[dict], retained: str, counter, limit: int,
-                    *, keep: int) -> str:
-    """Add host-authored blocks in order of value: requests, then tool output.
+                    *, keep: int, working_set: list[str] | None = None) -> str:
+    """Add host-authored blocks in order of value: requests, live working set, then tool output.
 
-    Unlike the summary text, neither block can be shrunk by the model, so each
-    is added only while the checkpoint still fits its reserved budget.
+    Unlike the summary text, none of these blocks can be rewritten by the model,
+    so each is added only while the checkpoint still fits its reserved budget.
     """
-    return retained_block(quote_block(content, requests, counter, limit, keep),
-                          retained, counter, limit)
+    with_quotes = quote_block(content, requests, counter, limit, keep)
+    with_ws = working_set_block(with_quotes, list(working_set or ()), counter, limit)
+    return retained_block(with_ws, retained, counter, limit)
 
 
 def serialize_turn(turn: list[StoredMessage]) -> str:
@@ -358,6 +453,7 @@ class ContextCompactor:
         previous, carried = split_evidence(previous)
         requests = merge_requests(carried, user_requests(turns, task_input, task_sequence))
         # Depends only on the covered turns, so one derivation serves every chunk.
+        working_set = working_set_parts(turns)
         retained = retained_outputs(turns, self.policy.retained_tool_results)
         index, calls = 0, 0
         usage: Usage | None = None
@@ -421,7 +517,7 @@ class ContextCompactor:
                     usage_missing = True
                 previous, index, calls = content, end, calls + 1
         content = attach_evidence(previous, requests, retained, self.builder.counter, limit,
-                                  keep=self.policy.retained_user_requests)
+                                  keep=self.policy.retained_user_requests, working_set=working_set)
         return content, None if usage_missing else usage
 
     @staticmethod
