@@ -190,8 +190,12 @@ class ApplyPatchTool(FileTool):
         if getattr(filesystem, 'require_versions', False):
             # Validate every read revision before any file is changed.
             for plan in plans:
-                if plan.action != 'created' and filesystem.versions.get(plan.path) != sha256(plan.before).hexdigest():
-                    raise PatchError(f'{plan.path}: provide the latest read SHA256 in versions before patching')
+                if plan.action != 'created':
+                    tracked = filesystem.versions.get(plan.path)
+                    if tracked is None:
+                        raise PatchError(f'{plan.path}: read the file first before patching')
+                    if tracked != sha256(plan.before).hexdigest():
+                        raise PatchError(f'{plan.path}: file changed since it was read; read it again before patching')
         return self._commit(filesystem, plans)
 
     def _plan(self, filesystem: WorkspaceFS, section: Section) -> Plan:

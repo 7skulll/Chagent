@@ -17,6 +17,27 @@ class DeferredTools:
     names: set[str] = field(default_factory=set)
 
 
+@dataclass(slots=True)
+class FileVersions:
+    """SHA-256 digests observed by file tools during one run.
+
+    Shared by value between ``RunState`` and every ``ToolContext`` of the run
+    so optimistic locking is enforced server-side without asking the model to
+    copy 64-character hashes into tool arguments.
+    """
+
+    digests: dict[str, str] = field(default_factory=dict)
+
+    def record(self, relative_path: str, digest: str) -> None:
+        self.digests[relative_path] = digest
+
+    def forget(self, relative_path: str) -> None:
+        self.digests.pop(relative_path, None)
+
+    def get(self, relative_path: str) -> str | None:
+        return self.digests.get(relative_path)
+
+
 @dataclass(frozen=True, slots=True)
 class ToolContext:
     workspace: Path
@@ -26,6 +47,8 @@ class ToolContext:
     workspace_identity: tuple[int, int] | None = None
     #: Present only when the run declares tools on demand.
     deferred: DeferredTools | None = None
+    #: Run-scoped read/write SHA-256 cache for automatic optimistic locking.
+    file_versions: FileVersions = field(default_factory=FileVersions)
     user_skills: dict | None = None
     loaded_user_skills: set[str] = field(default_factory=set)
     #: Controller-owned disposable task binding; absent in the default product profile.

@@ -95,7 +95,7 @@ def create_demo_runner(
     allow_host_commands: bool = False,
     context_policy: ContextPolicy | None = None, token_counter: TokenCounter | None = None,
     compaction_policy: CompactionPolicy | None = None,
-    max_turns: int = 32,
+    max_turns: int = 48,
     memory_policy: MemoryPolicy | None = None,
     max_tool_concurrency: int = 4,
     memory_worker_concurrency: int = 1,
@@ -152,7 +152,7 @@ def create_runner(
     timeout: float = 600,
     wall_timeout: float = 3600.0,
     compaction_policy: CompactionPolicy | None = None,
-    max_turns: int = 32,
+    max_turns: int = 48,
     memory_policy: MemoryPolicy | None = None,
     max_tool_concurrency: int = 4,
     memory_worker_concurrency: int = 1,
@@ -242,7 +242,7 @@ def create_runner(
 
 
 def create_task_runner(database: Database, model: Model, client: ModelClient, *,
-                       task, session_id, control_workspace, max_turns=32,
+                       task, session_id, control_workspace, max_turns=48,
                        timeout=600, wall_timeout=3600) -> AgentRunner:
     """Controlled internal task profile. Does not install local builtin tools.
 

@@ -592,6 +592,7 @@ class AgentRunner:
             workspace=state.session.workspace, session_id=session_id, run_id=run_id,
             workspace_id=state.session.workspace_id,
             workspace_identity=state.workspace_identity, deferred=state.deferred,
+            file_versions=state.file_versions,
             user_skills=state.user_skills, loaded_user_skills=state.loaded_user_skills,
             task_id=self.task_execution.task_id if self.task_execution is not None else None,
         )

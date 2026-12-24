@@ -41,7 +41,7 @@ class ExecCommandTool(AgentTool):
                     "workdir": {"type": "string", "minLength": 1},
                     # One-shot invocation budget; ignored when yielding, where
                     # CHAGENT_PROCESS_TIMEOUT bounds the whole process instead.
-                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 30_000},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 120_000},
                     "yield_time_ms": {"type": "integer", "minimum": 100, "maximum": 30_000},
                     "max_output_chars": {"type": "integer", "minimum": 1, "maximum": 64_000},
                 }, "required": ["cmd"], "additionalProperties": False,

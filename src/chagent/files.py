@@ -47,9 +47,9 @@ class FileService(WorkspaceFS):
         if overwrite and self.require_versions:
             expected = self.versions.get('/'.join(self.parts(path)))
             if expected is None:
-                raise FileConflict('Read the latest file first and provide its SHA256 before editing')
+                raise FileConflict('Read the file first before overwriting or editing it')
             if expected_hash is not None and expected_hash != expected:
-                raise FileConflict('File revision does not match the supplied read version')
+                raise FileConflict('File changed since it was read; read it again before editing')
             expected_hash = expected
         return super().write(path, data, overwrite=overwrite, expected_hash=expected_hash, **kwargs)
 
@@ -57,8 +57,10 @@ class FileService(WorkspaceFS):
     def remove(self, path, *, expected_hash=None):
         if self.require_versions:
             expected = self.versions.get('/'.join(self.parts(path)))
-            if expected is None or (expected_hash is not None and expected != expected_hash):
-                raise FileConflict('Provide the read version before deleting a file')
+            if expected is None:
+                raise FileConflict('Read the file first before deleting it')
+            if expected_hash is not None and expected != expected_hash:
+                raise FileConflict('File changed since it was read; read it again before deleting')
             expected_hash = expected
         # Model patch deletions are recoverable through the same trash service.
         with self.parent(path) as (parent, name):

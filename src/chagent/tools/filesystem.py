@@ -13,6 +13,7 @@ from chagent.documents import ParseCache, is_binary_document, parse_with_cache
 from chagent.tools.base import AgentTool, AgentToolResult, AgentToolUpdateCallback
 from chagent.tools.context import ToolContext
 from chagent.tools.edit_diff import Edit, apply_edits
+from chagent.tools.post_write_check import check_written_files, format_static_check_issues
 from chagent.tools.workspace import WorkspaceFS
 
 
@@ -57,10 +58,12 @@ class FileTool(AgentTool):
         if context is None:
             raise PermissionError("A session workspace is required")
         from chagent.files import FileService
-        versions = params.get("versions", {})
+        versions = dict(context.file_versions.digests)
+        if params.get("versions"):
+            versions.update(params["versions"])
         if params.get("expected_sha256") and params.get("path"):
             probe = WorkspaceFS(context.workspace)
-            versions = {"/".join(probe.parts(params["path"])): params["expected_sha256"]}
+            versions["/".join(probe.parts(params["path"]))] = params["expected_sha256"]
         filesystem = FileService(context.workspace, expected_identity=context.workspace_identity,
                                  allow_absolute=True, require_versions=getattr(self, "versioned_files", False), versions=versions)
         # Every file tool runs off the event loop, writes included. edit_file
@@ -86,6 +89,10 @@ class FileTool(AgentTool):
             # a half-finished write is still reported as unknown, not as done.
             await asyncio.gather(task, return_exceptions=True)
             raise
+        if not result.is_error:
+            self._update_file_versions(result, filesystem, params, context)
+            if self.name in {"write_file", "edit_file", "apply_patch"}:
+                await self._run_post_write_checks(result, filesystem, params)
         # The write has already happened by now. Naming the output and linking
         # it for the "recent changes" panel is bookkeeping: a database timeout
         # here must not turn a completed write into a failed tool call, or the
@@ -98,6 +105,47 @@ class FileTool(AgentTool):
             details["bookkeeping_error"] = type(error).__name__
             result.details = details
         return result
+
+    def _update_file_versions(self, result: AgentToolResult, filesystem: WorkspaceFS,
+                              params: JsonObject, context: ToolContext) -> None:
+        """Keep the run's server-side SHA-256 map in sync with read/write results."""
+        details = result.details if isinstance(result.details, dict) else {}
+        if self.name == "apply_patch":
+            for item in details.get("files", []):
+                rel = item.get("path")
+                if not rel:
+                    continue
+                if item.get("action") == "deleted":
+                    context.file_versions.forget(rel)
+                elif item.get("sha256"):
+                    context.file_versions.record(rel, item["sha256"])
+        elif self.name in {"read_file", "write_file", "edit_file"} and details.get("sha256") and params.get("path"):
+            rel = "/".join(filesystem.parts(params["path"]))
+            context.file_versions.record(rel, details["sha256"])
+
+    async def _run_post_write_checks(self, result: AgentToolResult, filesystem: WorkspaceFS,
+                                     params: JsonObject) -> None:
+        """Attach zero-turn host-side syntax/lint feedback right after a write."""
+        details = result.details if isinstance(result.details, dict) else {}
+        if self.name == "apply_patch":
+            paths = [item["path"] for item in details.get("files", [])
+                     if item.get("path") and item.get("action") != "deleted"]
+        elif params.get("path"):
+            paths = ["/".join(filesystem.parts(params["path"]))]
+        else:
+            paths = []
+        if not paths:
+            return
+        issues = await asyncio.to_thread(check_written_files, filesystem.root, paths)
+        if not issues:
+            return
+        details["static_check_issues"] = issues
+        result.details = details
+        block = format_static_check_issues(issues)
+        if result.content and isinstance(result.content[-1], TextContent):
+            result.content[-1] = TextContent(result.content[-1].text + block)
+        else:
+            result.content.append(TextContent(block.lstrip("\n")))
 
     async def _annotate_outputs(self, result: AgentToolResult, filesystem: WorkspaceFS,
                                 params: JsonObject, context: ToolContext | None = None) -> None:
@@ -300,8 +348,15 @@ class EditFileTool(FileTool):
         data = filesystem.read(path)
         original = data.decode("utf-8")
         digest = sha256(data).hexdigest()
-        if params.get("expected_sha256", digest) != digest:
+        if "expected_sha256" in params and params["expected_sha256"] != digest:
             raise ValueError("File changed since it was read")
+        if getattr(filesystem, "require_versions", False):
+            rel = "/".join(filesystem.parts(path))
+            tracked = filesystem.versions.get(rel)
+            if tracked is None:
+                raise ValueError("Read the file first before editing")
+            if tracked != digest:
+                raise ValueError("File changed since it was read; read it again before editing")
         edits = [Edit(item["old_text"], item["new_text"]) for item in params["edits"]]
         updated, applied = apply_edits(original, edits, path)
         new_digest = filesystem.write(path, updated.encode("utf-8"), overwrite=True, expected_hash=digest)

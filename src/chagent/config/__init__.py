@@ -34,7 +34,7 @@ class Settings:
     db_pool_max_size: int = 4
     db_timeout: float = 5.0
     allow_host_commands: bool = False
-    max_turns: int = 32
+    max_turns: int = 48
     max_tool_concurrency: int = 4
     memory_worker_concurrency: int = 1
     # Legacy setting accepted only as "off"; the deployment supplies the boundary.
@@ -208,7 +208,7 @@ class Settings:
             db_pool_max_size=int(values.get("CHAGENT_DB_POOL_MAX_SIZE", "4")),
             db_timeout=float(values.get("CHAGENT_DB_TIMEOUT", "5")),
             allow_host_commands=allow_commands == "true",
-            max_turns=int(values.get("CHAGENT_MAX_TURNS", "32")),
+            max_turns=int(values.get("CHAGENT_MAX_TURNS", "48")),
             max_tool_concurrency=int(values.get("CHAGENT_MAX_TOOL_CONCURRENCY", "4")),
             memory_worker_concurrency=int(values.get("CHAGENT_MEMORY_WORKER_CONCURRENCY", "1")),
             sandbox=values.get("CHAGENT_SANDBOX", "off").strip().lower(),

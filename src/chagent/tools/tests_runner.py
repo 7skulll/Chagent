@@ -25,6 +25,7 @@ from chagent.tools.sandbox import Sandbox
 MAX_CAPTURE_BYTES = 262_144
 OUTPUT_TAIL_CHARS = 4_000
 MAX_MESSAGE_CHARS = 600
+MAX_TRACEBACK_CHARS = 800
 
 
 def detect_suite(workspace: Path) -> str:
@@ -104,6 +105,55 @@ def _count(text: str, word: str) -> int:
     return int(match.group(1)) if match else 0
 
 
+def _compact_traceback(lines: list[str], *, max_lines: int = 10) -> str:
+    kept = [line.rstrip() for line in lines if line.strip()]
+    if len(kept) > max_lines:
+        kept = kept[-max_lines:]
+    text = "\n".join(kept)
+    if len(text) > MAX_TRACEBACK_CHARS:
+        text = "…" + text[-(MAX_TRACEBACK_CHARS - 1):]
+    return text
+
+
+def _pytest_failure_blocks(output: str) -> dict[str, tuple[str, str]]:
+    """Map pytest failure headers (``___ test_name ___``) to ``(location, traceback)``."""
+    blocks: dict[str, tuple[str, str]] = {}
+    for match in re.finditer(
+        r"^_{3,}\s+(.+?)\s+_{3,}\n(.*?)(?=\n_{3,}\s|\n={3,}\s|\Z)",
+        output, re.M | re.S,
+    ):
+        header = match.group(1).strip()
+        body_lines = match.group(2).strip().splitlines()
+        location = ""
+        for line in body_lines:
+            loc = re.match(r"^([^\s:][^:]*:\d+):", line.strip())
+            if loc:
+                location = loc.group(1)
+        tb = _compact_traceback(body_lines)
+        blocks[header] = (location, tb)
+    return blocks
+
+
+def _match_pytest_block(node_id: str, blocks: dict[str, tuple[str, str]]) -> tuple[str, str]:
+    if not blocks:
+        return "", ""
+    # pytest node id is e.g. "tests/test_app.py::TestCls::test_fn" while the
+    # section header is "TestCls.test_fn" or "test_fn".
+    parts = node_id.split("::")
+    candidates = [node_id]
+    if len(parts) >= 2:
+        candidates.append(".".join(parts[1:]))
+        candidates.append(parts[-1])
+    for key in candidates:
+        if key in blocks:
+            return blocks[key]
+    tail = parts[-1]
+    for key, value in blocks.items():
+        if key == tail or key.endswith(f".{tail}") or tail in key:
+            return value
+    return "", ""
+
+
 def summarize_pytest(output: str) -> tuple[dict, list[dict]]:
     # A failure traceback can include earlier output such as "99 passed".
     # Only the runner's summary carries a duration and final totals.
@@ -115,11 +165,18 @@ def summarize_pytest(output: str) -> tuple[dict, list[dict]]:
     for name in ("skipped", "xfailed", "xpassed", "deselected"):
         if value := _count(summary, name):
             counts[name] = value
+    blocks = _pytest_failure_blocks(output)
     failures = []
     for pattern in (r"^FAILED (\S+)(?: - (.*))?$", r"^ERROR (\S+)(?: - (.*))?$"):
         for match in re.finditer(pattern, output, re.M):
             name, message = match.group(1), (match.group(2) or "").strip()
-            failures.append({"name": name, "message": (message or "collection error")[:MAX_MESSAGE_CHARS]})
+            location, tb = _match_pytest_block(name, blocks)
+            entry = {"name": name, "message": (message or "collection error")[:MAX_MESSAGE_CHARS]}
+            if location:
+                entry["location"] = location
+            if tb:
+                entry["traceback"] = tb
+            failures.append(entry)
     return counts, failures
 
 
@@ -136,10 +193,21 @@ def summarize_unittest(output: str) -> tuple[dict, list[dict]]:
     for match in re.finditer(r"^(FAIL|ERROR): (\S+) \((.*?)\)\n(.*?)(?=\n(?:FAIL|ERROR): |\n-{20,}|\Z)",
                              output, re.M | re.S):
         _, name, location, block = match.groups()
-        detail = [line.strip() for line in block.strip().splitlines() if line.strip()]
+        raw_lines = [line for line in block.strip().splitlines() if line.strip()]
+        detail = [line.strip() for line in raw_lines]
+        frame = ""
+        for line in detail:
+            frame_match = re.match(r'^File "([^"]+)", line (\d+)', line)
+            if frame_match:
+                frame = f"{frame_match.group(1)}:{frame_match.group(2)}"
         # 3.11+ already reports the full id inside the parentheses.
         label = location if location.endswith(f".{name}") else f"{location}.{name}"
-        found.append({"name": label, "message": (detail[-1] if detail else "")[:MAX_MESSAGE_CHARS]})
+        entry = {"name": label, "message": (detail[-1] if detail else "")[:MAX_MESSAGE_CHARS]}
+        if frame:
+            entry["location"] = frame
+        if len(raw_lines) > 1:
+            entry["traceback"] = _compact_traceback(raw_lines)
+        found.append(entry)
     return counts, found
 
 
@@ -290,7 +358,11 @@ class RunTestsTool(AgentTool):
             header.append("Counts: " + ", ".join(f"{value} {name}" for name, value in counts.items()))
         if kept:
             header.append(f"Failures ({len(failures)} total, showing {len(kept)}):")
-            header.extend(f"{number}. {item['name']} - {item['message']}" for number, item in enumerate(kept, 1))
+            for number, item in enumerate(kept, 1):
+                loc = f" ({item['location']})" if item.get("location") else ""
+                header.append(f"{number}. {item['name']}{loc} - {item['message']}")
+                if item.get("traceback"):
+                    header.extend(f"   {line}" for line in item["traceback"].splitlines())
         tail = output.strip()[-OUTPUT_TAIL_CHARS:] if returncode != 0 or timed_out else ""
         text = "\n".join(header) + ("\n--- output tail ---\n" + tail if tail else "")
         return AgentToolResult(

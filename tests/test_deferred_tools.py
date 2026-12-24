@@ -78,7 +78,8 @@ class IndexTests(unittest.TestCase):
 class FaceTests(unittest.TestCase):
     def face(self, **overrides):
         values = dict(mode="code", allow_host_commands=True, processes=ProcessManager(),
-                      web=WebAccess("synthetic-key"))
+                      web=WebAccess("synthetic-key"),
+                      artifacts=MagicMock(database=MagicMock()))
         values.update(overrides)
         return create_builtin_registry(**values)
 

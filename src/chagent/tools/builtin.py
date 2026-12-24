@@ -54,10 +54,10 @@ EXECUTION_TOOLS = frozenset({"exec_command", "run_tests", "process"})
 #: process, a downloadable file, host execution).
 #:
 #: Deliberately **not** deferred: the read/write/edit/patch loop, directory
-#: listing, glob, grep, command execution and artifact pagination. Those are what
-#: the first three turns of every session use, and one extra `tool_search` turn
-#: costs more than the declaration it saves.
-DEFERRABLE_TOOLS = frozenset({"web_search", "web_fetch", "host_exec", "process", "run_tests", "create_file",
+#: listing, glob, grep, command execution, test runs, background processes and
+#: artifact pagination. Those are core engineering tools and paying an extra
+#: `tool_search` turn before verifying code costs more than the declaration.
+DEFERRABLE_TOOLS = frozenset({"web_search", "web_fetch", "host_exec", "create_file",
                               "search_task_history", "read_task_history", "list_recent_runs", "inspect_run"})
 
 #: Below this many deferrable tools the index and `tool_search` cost about what
@@ -114,9 +114,7 @@ def create_builtin_registry(*, mode: str, allow_host_commands: bool = False,
             tool.versioned_files = versioned_files
             tool.database = artifacts.database if artifacts is not None else None
             if versioned_files and tool.name != "create_directory":
-                tool.description += " Existing files require the latest read SHA256: expected_sha256 for write/edit, versions={relative_path: sha256} for apply_patch."
-                if tool.name == "edit_file":
-                    tool.parameters["required"].append("expected_sha256")
+                tool.description += " Read existing files before modifying or overwriting; file versions are tracked automatically by the harness."
                 if tool.name == "apply_patch":
                     tool.parameters["properties"]["versions"] = {"type":"object", "additionalProperties":{"type":"string","pattern":"^[0-9a-f]{64}$"}}
         registry.register(tool)
