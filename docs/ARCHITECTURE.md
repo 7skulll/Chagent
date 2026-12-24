@@ -75,7 +75,8 @@ flowchart TB
 | **P0-3 本地搜索与热路径加速** | `tools/search.py`, `tools/filesystem.py`, `tools/context.py`, `tools/edit_diff.py` | 已实现（`a2bece8`） | `test_search_tools.py` + `test_filesystem_tools.py` + `test_edit_tool.py` 通过（36 项） | 离线微基准已测 |
 | **M1 质量地基**（`FileVersionTracker`、写后静态检查、`run_tests`/`process` 常驻声明、120s 超时、`max_turns=48`、测试堆栈提炼） | `tools/context.py`, `post_write_check.py`, `filesystem.py`, `patch.py`, `builtin.py`, `command.py`, `tests_runner.py`, `agent/runner.py`, `config/__init__.py` | 已实现（`fb4369f` + 工作区重命名同步） | `test_m1_quality_foundation.py` + `test_deferred_tools.py`（见本轮自检结果） | **待真实模型对比验收** |
 | **自主评测平台（P0–P4, E1–E4）与 Terminal-Bench（TB0–TB2.3）** | `eval/` | 已实现（P5 未实现） | 离线单测通过；TB2.2 零付费控制为历史验收（`4024f67`） | TB2.3 **未验收**；`core-v2` 历史 `incomplete`；P0/M1 后**待重跑基线** |
-| **M2–M4 规划能力** | 未实现 | 待开发 | — | — |
+| **M2 编码质量与验收** | `agent/work_plan.py`、`runner.py`、`context/compactor.py`、`context/repo_map.py`、`agent/diff_critic.py` | 已实现，独立审查默认关闭 | [本地专项](TESTING.md#m2-编码质量与验收专项) | 待真实模型对照 |
+| **M3–M4 规划能力** | 未实现 | 待开发 | — | — |
 
 ---
 

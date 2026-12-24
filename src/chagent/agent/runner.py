@@ -3,6 +3,8 @@
 import asyncio
 import inspect
 import logging
+import json
+from dataclasses import replace
 import math
 from collections.abc import Callable
 from time import time_ns
@@ -16,7 +18,7 @@ from chagent.agent.budget import RunBudget
 from chagent.agent.types import FinishDecision, RunState
 from chagent.agent.stream_writer import TextStreamWriter
 from chagent.agent.turn_note import turn_note
-from chagent.agent.work_plan import WorkPlan
+from chagent.agent.work_plan import WorkPlan, user_waived
 from chagent.context.builder import BuiltContext, ContextBudgetError, ContextBuilder
 from chagent.context.manager import ContextManager
 from chagent.memory.service import MemoryService
@@ -93,10 +95,12 @@ class AgentRunner:
         max_tool_concurrency: int = 4,
         memory_worker=None,
         task_execution=None,
+        working_directory: str = ".",
     ):
         if max_turns < 1 or not math.isfinite(timeout) or timeout <= 0 or (wall_timeout is not None and
                 (not math.isfinite(wall_timeout) or wall_timeout <= 0)):
             raise ValueError("Run limits must be positive and finite")
+        self.working_directory = working_directory
         self.task_execution = task_execution
         self.model = model
         self.client = client
@@ -508,21 +512,11 @@ class AgentRunner:
             # workspace: skipping the scan keeps it out of large trees' way.
             return state
         if self.task_execution is None:
-            from chagent.context.repo_map import auto_repo_map_enabled, build_repo_map, load_agents_md
-            extras: list[str] = []
-            if state.environment:
-                extras.append(state.environment)
-            agents_block = await asyncio.to_thread(load_agents_md, root, expected_identity=identity)
-            if agents_block:
-                extras.append(agents_block)
-            if auto_repo_map_enabled():
-                repo_block = await asyncio.to_thread(
-                    build_repo_map, root, expected_identity=identity, min_code_files=2,
-                )
-                if repo_block:
-                    extras.append(repo_block)
-            if extras:
-                state.environment = "\n\n".join(extras)
+            from chagent.context.repo_map import load_agents_md
+            agents = await asyncio.to_thread(load_agents_md, root, expected_identity=identity,
+                                             subdirectory=self.working_directory)
+            if agents:
+                state.environment = "\n\n".join(filter(None, [state.environment, agents]))
         if self.sandbox is not None:
             # Run-static, like the environment snapshot: the probe is cached per
             # policy, so this costs one subprocess sweep per process, not per run.
@@ -597,13 +591,48 @@ class AgentRunner:
         return model_call_id, message
 
     async def _loop(self, state: RunState, budget=None) -> RunResult:
-        run_id, session_id = state.run_id, state.session.id
         # Legacy session mode still selects its stored face in diagnostic builds.
         # Production unified runners map both legacy values to one executor.
         executor = self.executor_for(state.session.mode)
         prompt_mode = self.prompt_mode_for(state.session.mode)
         # Frozen task profiles and legacy sessions keep their original prompts.
         plan = WorkPlan() if prompt_mode == "unified" else None
+        if plan is None:
+            return await self._run_turns(state, budget, executor, prompt_mode, None, "")
+        content = state.current_input.message.content
+        request = content if isinstance(content, str) else "\n".join(
+            block.text for block in content if isinstance(block, TextContent))
+        plan.user_waived_verification = user_waived(request)
+        try:
+            result = await self._run_turns(state, budget, executor, prompt_mode, plan, request)
+        except (RunExecutionError, ContextBudgetError, TimeoutError, asyncio.CancelledError) as exc:
+            if isinstance(exc, asyncio.CancelledError) and not (budget and budget.expired):
+                raise
+            reason = getattr(exc, "end_reason", "context_budget_exhausted"
+                             if isinstance(exc, ContextBudgetError) else "run_timeout")
+            await self._verification_notice(state, plan.outcome(executor.registry, reason))
+            raise
+        data = plan.outcome(executor.registry)
+        warning = await self._verification_notice(state, data)
+        if warning and result.message:
+            result = replace(result, message=replace(result.message,
+                             content=[*result.message.content, TextContent(warning)]))
+        return replace(result, verification_outcome=data["verification_outcome"])
+
+    async def _verification_notice(self, state, data):
+        await self.runs.event(state.run_id, "verification_outcome", data)
+        if data["verification_outcome"] == "completed_verified":
+            return ""
+        label = "用户豁免验证" if data["user_waived_verification"] else "未通过完整验证"
+        warning = f"\n\n⚠ {label}\n" + json.dumps(data, ensure_ascii=False)
+        notice = AssistantMessage([TextContent(warning)], self.model.api, self.model.provider,
+                                  self.model.id, time_ns() // 1_000_000, "stop")
+        await self.runs.emit(state.run_id, "text_delta", {"delta": warning, "count": 1})
+        state.append_committed(await self.runs.save_notice(state.run_id, state.session.id, notice))
+        return warning
+
+    async def _run_turns(self, state, budget, executor, prompt_mode, plan, request):
+        run_id, session_id = state.run_id, state.session.id
         tool_context = ToolContext(
             workspace=state.session.workspace, session_id=session_id, run_id=run_id,
             workspace_id=state.session.workspace_id,
@@ -619,8 +648,14 @@ class AgentRunner:
             model_call_id, message = await self._model_turn(state, built)
             calls = validated_calls(message)
             if not calls:
-                if plan is not None and type(self.client).__name__ != "FakeModelClient":
+                if plan is not None:
                     remaining = self.max_turns - 1 - iteration
+                    if (plan.source_modified and not plan.failures and not plan.no_suite
+                            and not plan.user_waived_verification and not plan.unavailable):
+                        from chagent.tools.tests_runner import detect_suite
+                        plan.no_suite = not await asyncio.to_thread(detect_suite, state.session.workspace, fallback="")
+                    if remaining < 2 and plan.gate_blocks < plan.max_gate_blocks and plan.source_modified:
+                        plan.unavailable = plan.unavailable or "turn_budget"
                     gate_prompt = plan.completion_gate_message(
                         executor.registry, remaining_turns=remaining,
                     )
@@ -635,21 +670,21 @@ class AgentRunner:
                     from chagent.agent.diff_critic import (
                         collect_diff_excerpt, run_diff_critic, should_run_critic,
                     )
-                    if should_run_critic(
+                    verified = plan.outcome(executor.registry)["verification_outcome"] == "completed_verified"
+                    if verified and should_run_critic(
                         len(plan.changed_files), plan.changed_lines,
                         critic_runs=plan.critic_runs, remaining_turns=remaining,
                     ):
                         plan.critic_runs += 1
                         diff_text = await asyncio.to_thread(
                             collect_diff_excerpt, state.session.workspace, sorted(plan.changed_files),
+                            expected_identity=state.workspace_identity,
                         )
-                        user_msg = state.current_input.message
-                        req_text = (user_msg.content if isinstance(user_msg.content, str) else
-                                    "\n".join(b.text for b in user_msg.content if isinstance(b, TextContent)))
                         verdict = await run_diff_critic(
-                            self.client, self.model, user_request=req_text,
+                            self.client, self.model, user_request=request,
                             diff_text=diff_text, test_summary=plan.last_test_summary,
                             workspace=state.session.workspace, run_id=run_id,
+                            recorder=self.runs, iteration=self.max_turns,
                         )
                         await self.runs.event(run_id, "diff_critic_completed", {
                             "passed": verdict.passed, "issue_count": len(verdict.issues),
@@ -672,11 +707,11 @@ class AgentRunner:
                 # The model was already told the call is unchanged; repeating it
                 # again converts a stalled attempt into an explicit ending.
                 raise RunExecutionError("Repeated tool calls made no progress", "repeated_tool_call")
+            if plan is not None:
+                plan.observe(calls, batch.results, executor.registry)
             decision = decide_next_step(batch.results)
             if decision.action == "complete":
                 return RunResult(run_id, session_id, None, decision.reason, batch.messages)
-            if plan is not None:
-                plan.observe(calls, batch.results, executor.registry)
         raise RunExecutionError("Maximum model turns exceeded", "turn_limit")
 
     async def _response(self, run_id: UUID, request: ModelRequest) -> AssistantMessage:

@@ -325,6 +325,18 @@ class RunRepository:
         self.notifications.notify(run_id)
         return call_id
 
+    async def finish_critic(self, run_id, call_id, message, status):
+        """Account for auxiliary usage without adding the review to chat history."""
+        async with self.database.transaction() as connection:
+            await self.check_owner(connection, run_id)
+            await connection.execute(
+                "UPDATE model_calls SET status=%s, response=%s, ended_at=now() WHERE id=%s AND run_id=%s",
+                (status, Jsonb(message_to_dict(message)) if message else None, call_id, run_id))
+            await self._event(connection, run_id, "model_completed", {
+                "model_call_id": str(call_id), "purpose": "diff_critic", "status": status,
+                "stop_reason": message.stop_reason if message else status}, locked=True)
+        self.notifications.notify(run_id)
+
     async def save_response(
         self, run_id: UUID, session_id: UUID, model_call_id: UUID, message: AssistantMessage,
     ) -> StoredMessage:

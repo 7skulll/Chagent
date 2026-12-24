@@ -121,6 +121,13 @@ class DockerInvocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.root / 'site-alive').exists())
         self.assertFalse(self.sandbox._cleanup_pending)
 
+    async def test_parallel_daemon_invocations_keep_separate_exit_status(self):
+        await self.call("true")
+        first, second = await asyncio.gather(
+            self.call("sleep 0.1; exit 7"), self.call("sleep 0.25; exit 3"))
+        self.assertEqual([first.details["exit_code"], second.details["exit_code"]], [7, 3])
+        self.assertTrue(all(r.details["boundary"]["cleanup_confirmed"] for r in (first, second)))
+
     async def test_timeout_and_normal_exit_reap_background_children(self):
         for timeout, ending in [(500, 'sleep 20'), (5000, 'true')]:
             with self.subTest(timeout=timeout):

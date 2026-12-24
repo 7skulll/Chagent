@@ -178,6 +178,7 @@ def create_runner(
     defer_tools: bool = False,
     history_tools: bool = True,
     include_skills: bool = True,
+    working_directory: str = ".",
 ) -> AgentRunner:
     if single_face and not isinstance(client, FakeModelClient):
         raise ValueError("single_face is reserved for the deterministic diagnostic client")
@@ -207,6 +208,7 @@ def create_runner(
                                    policy=memory_policy, jobs=jobs)
     runner = AgentRunner(
         model=model, client=client, context=builder,
+        working_directory=working_directory,
         tools=(faces.get("code") or default_face) if single_face else default_face,        conversations=conversations, runs=runs,
         context_manager=ContextManager(builder, conversations, runs, SummaryRepository(database), policy=compaction_policy,
                                        modes=tuple(faces)),

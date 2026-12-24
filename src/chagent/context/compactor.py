@@ -5,6 +5,8 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 import json
+from pathlib import Path
+import re
 from time import monotonic_ns
 from uuid import UUID
 
@@ -96,7 +98,7 @@ RETAINED_TOTAL_CHARS = 1600
 WORKING_SET_HEADER = "Live working set retained verbatim (not summarized):"
 WORKING_SET_MARKER = "\n\n" + WORKING_SET_HEADER + "\n\n"
 FAILURE_TRACEBACK_CHARS = 4000
-_EXPLORATION_TOOLS = frozenset({"list_dir", "glob", "grep"})
+_EXPLORATION_TOOLS = frozenset({"list_dir", "glob", "grep", "repo_map"})
 
 # The user's own words are the one part of a checkpoint the summarizer must not
 # touch: a constraint restated by a model is a claim about what the model read,
@@ -154,6 +156,8 @@ def fresh_window_content(turns: list[list[StoredMessage]], limit: int, counter,
         parts.append("User requests from those turns, quoted and possibly truncated:\n"
                      + "\n".join(f"- {text}" for text in kept))
     content = "\n\n".join(parts)
+    if requests and counter.count([BasicContextBuilder.summary_message(content)]) > limit:
+        content = quote_block("\n\n".join(parts[:2]), user_requests(turns), counter, limit, 2)
     content = working_set_block(content, working_set_parts(turns), counter, limit)
     evidence = retained_outputs(turns, retained)
     if evidence:
@@ -169,82 +173,111 @@ class CompactionError(ValueError):
     pass
 
 
-def working_set_parts(turns: list[list[StoredMessage]]) -> list[str]:
-    """Extract high-priority engineering state: failing traceback, then modified files."""
-    flat = [item for turn in turns for item in turn]
-    call_args: dict[str, dict] = {}
-    for item in flat:
-        if isinstance(item.message, AssistantMessage):
-            for block in item.message.content:
-                if isinstance(block, ToolCall):
-                    call_args[block.id] = block.arguments
+def _excerpt(text, size):
+    if len(text) <= size:
+        return text
+    head = size // 3
+    return text[:head] + "\n[...]\n" + text[-(size - head - 7):]
 
-    parts: list[str] = []
-    # Priority 1: newest failing test/command output (up to 4000 chars, tail-preserving).
-    for item in reversed(flat):
-        message = item.message
-        if (not isinstance(message, ToolResultMessage) or not message.is_error
-                or message.artifact is not None
-                or message.tool_name not in {"run_tests", "exec_command"}):
-            continue
-        text = "\n".join(block.text for block in message.content if isinstance(block, TextContent)).strip()
-        if not text:
-            continue
-        if len(text) > FAILURE_TRACEBACK_CHARS:
-            text = "[earlier output omitted]\n" + text[-(FAILURE_TRACEBACK_CHARS - 25):]
-        parts.append(f"Latest failing verification ({message.tool_name}):\n{text}")
-        break
 
-    # Priority 2: distinct files modified in these turns.
-    modified: list[str] = []
-    seen: set[str] = set()
-    for item in flat:
-        message = item.message
-        if (not isinstance(message, ToolResultMessage) or message.is_error
-                or message.tool_name not in {"write_file", "edit_file", "apply_patch"}):
-            continue
-        details = message.details if isinstance(message.details, dict) else {}
-        paths: list[str] = []
-        if isinstance(details.get("files"), list):
-            paths.extend(f["path"] for f in details["files"] if isinstance(f, dict) and isinstance(f.get("path"), str))
-        elif isinstance(details.get("path"), str):
-            paths.append(details["path"])
-        elif isinstance(call_args.get(message.tool_call_id, {}).get("path"), str):
-            paths.append(call_args[message.tool_call_id]["path"])
-        for path in paths:
-            if path and path not in seen:
-                seen.add(path)
-                modified.append(path)
-                if len(modified) >= 20:
-                    break
-        if len(modified) >= 20:
-            break
+def working_set_parts(turns: list[list[StoredMessage]], versions=None) -> list[str]:
+    """Replay committed facts, keeping only unresolved checks and latest edits."""
+    from chagent.agent.work_plan import check_passed, command_check, covers
+    calls, failures, modified = {}, {}, {}
+    for turn in turns:
+        for item in turn:
+            message = item.message
+            if isinstance(message, AssistantMessage):
+                calls.update((b.id, b.arguments) for b in message.content if isinstance(b, ToolCall))
+            if not isinstance(message, ToolResultMessage) or message.artifact is not None:
+                continue
+            args = calls.get(message.tool_call_id, {})
+            details = message.details if isinstance(message.details, dict) else {}
+            text = "\n".join(b.text for b in message.content if isinstance(b, TextContent)).strip()
+            if message.tool_name in {"run_tests", "exec_command"}:
+                shell = message.tool_name == "exec_command"
+                if shell and (check := command_check(args, details)):
+                    details, shell = check, False
+                scope = (str(details.get("suite", message.tool_name)),
+                         str(args.get("cmd", message.tool_call_id) if shell else
+                             details.get("selection", args.get("selection", ""))))
+                if message.is_error and text and not (scope[0] in {"pytest", "unittest"}
+                                                       and details.get("exit_code") == 5):
+                    failures.pop(scope, None)
+                    failures[scope] = (message.tool_name, _excerpt(text, FAILURE_TRACEBACK_CHARS))
+                elif not message.is_error and (check_passed(details) or
+                                                (shell and details.get("exit_code") == 0)):
+                    for failed in list(failures):
+                        if covers(scope, failed):
+                            del failures[failed]
+            elif not message.is_error and message.tool_name in {"write_file", "edit_file", "apply_patch"}:
+                for row in details.get("files") or [details]:
+                    if not isinstance(row, dict):
+                        continue
+                    path = row.get("path") or args.get("path")
+                    if not isinstance(path, str) or not path:
+                        continue
+                    path = str(Path(path))
+                    modified.pop(path, None)
+                    digest = row.get("sha256")
+                    note = ""
+                    if message.tool_name == "edit_file":
+                        hunks = re.findall(r"^@@ [^\n]+", text, re.M)
+                        lines = [l for l in text.splitlines() if l.startswith(("+", "-"))
+                                 and not l.startswith(("+++", "---"))]
+                        note = " ".join(hunks[:4]) if len(text) > 600 else " ".join(hunks[:1] + lines)
+                    elif "added" in row:
+                        note = f"{row.get('action', 'patch')} +{row['added']} -{row.get('removed', 0)}"
+                    elif isinstance(args.get("content"), str):
+                        note = "write L1-" + str(len(args["content"].splitlines()))
+                    if versions is not None and digest and versions.get(path) != digest:
+                        note = ""
+                    modified[path] = note[:300]
+    parts = []
+    if failures:
+        tool, text = next(reversed(failures.values()))
+        parts.append(f"Latest failing verification ({tool}):\n{text}")
     if modified:
-        parts.append("Modified files:\n" + "\n".join(f"- {path}" for path in modified))
+        paths = list(reversed(modified))
+        parts.append("Modified files:\n" + "\n".join("- " + path for path in paths))
+        parts.extend(f"{path}: {modified[path]}" for path in paths if modified[path])
     return parts
 
 
 def working_set_block(content: str, parts: list[str], counter, limit: int) -> str:
-    """Attach working-set items in priority order within the reserved summary budget."""
-    if not parts:
-        return content
-    kept: list[str] = []
+    kept = []
+
+    def fits(part):
+        candidate = content + WORKING_SET_MARKER + "\n\n".join([*kept, part])
+        return counter.count([BasicContextBuilder.summary_message(candidate)]) <= limit
     for part in parts:
-        trial_parts = [*kept, part]
-        candidate = content + WORKING_SET_MARKER + "\n\n".join(trial_parts)
-        if counter.count([BasicContextBuilder.summary_message(candidate)]) <= limit:
-            kept = trial_parts
-            continue
-        # If a long traceback doesn't fit whole, try a shorter tail before dropping it.
-        if len(part) > 1200:
-            shortened = part[:60] + "\n[truncated to fit summary budget]\n" + part[-1000:]
-            trial_parts = [*kept, shortened]
-            candidate = content + WORKING_SET_MARKER + "\n\n".join(trial_parts)
-            if counter.count([BasicContextBuilder.summary_message(candidate)]) <= limit:
-                kept = trial_parts
-    if not kept:
+        if fits(part):
+            kept.append(part)
+        elif part.startswith(("Latest failing", "Modified files")):
+            size = min(len(part), limit * 4)
+            while size >= 64:
+                short = _excerpt(part, size)
+                if fits(short):
+                    kept.append(short)
+                    break
+                size //= 2
+        else:
+            break
+    return content + WORKING_SET_MARKER + "\n\n".join(kept) if kept else content
+
+
+def refresh_working_set(content, history, run_id, versions, counter, limit, keep, *, minimal=False):
+    """Rebuild the live block from the full run, including earlier checkpoints."""
+    active = [item for item in history if item.run_id == run_id]
+    parts = working_set_parts([active], versions)
+    if not parts and WORKING_SET_MARKER not in content and not minimal:
         return content
-    return content + WORKING_SET_MARKER + "\n\n".join(kept)
+    body, requests = split_evidence(content)
+    if minimal:
+        paths = [part for part in parts if part.startswith("Modified files:")]
+        return attach_evidence("", requests, "", counter, limit, keep=min(keep, 2), working_set=paths)
+    retained = content.partition(RETAINED_MARKER)[2]
+    return attach_evidence(body, requests, retained, counter, limit, keep=keep, working_set=parts)
 
 
 def retained_outputs(turns: list[list[StoredMessage]], count: int) -> str:
@@ -259,6 +292,10 @@ def retained_outputs(turns: list[list[StoredMessage]], count: int) -> str:
         text = "\n".join(block.text for block in message.content if isinstance(block, TextContent)).strip()
         if not text:
             continue
+        if message.tool_name in {"run_tests", "exec_command"} and message.is_error:
+            continue
+        if message.tool_name in {"edit_file", "write_file", "apply_patch"} and message.details:
+            continue  # versioned evidence belongs only in the replaceable working set
         candidates.append((idx, message, text))
     # Prefer non-exploration results first, falling back to exploration results if slots remain.
     ordered = (
@@ -345,26 +382,25 @@ def merge_requests(*groups: list[dict]) -> list[dict]:
 
 
 def quote_block(content: str, requests: list[dict], counter, limit: int, keep: int) -> str:
-    """Attach the newest requests that still fit, dropping the oldest first.
-
-    Packing from the newest backwards is the point: when the budget only holds
-    two of five requests, the two that produced the current task are the ones
-    that must survive. A request too large for the remaining room is truncated,
-    not paraphrased.
-    """
+    """Prioritize the latest correction, then the original request, then recent history."""
     if keep <= 0 or not requests:
         return content
     picked: list[dict] = []
     block = ""
-    for request in reversed(requests[-keep:]):
+    ordered = [requests[-1], *requests[:1], *reversed(requests[1:-1])] if len(requests) > 1 else requests
+    for request in ordered[:keep]:
         text = request["text"]
         if len(text) > USER_QUOTES_PER_REQUEST_CHARS:
             text = text[:USER_QUOTES_PER_REQUEST_CHARS] + " [truncated]"
-        trial = [{"sequence": request["sequence"], "text": text}, *picked]
-        candidate = content + USER_QUOTES_MARKER + json.dumps({"user_requests": trial}, ensure_ascii=False)
-        if counter.count([BasicContextBuilder.summary_message(candidate)]) > limit:
-            break
-        picked, block = trial, candidate
+        while True:
+            trial = sorted([{"sequence": request["sequence"], "text": text}, *picked], key=lambda r: r["sequence"])
+            candidate = content + USER_QUOTES_MARKER + json.dumps({"user_requests": trial}, ensure_ascii=False)
+            if counter.count([BasicContextBuilder.summary_message(candidate)]) <= limit:
+                picked, block = trial, candidate
+                break
+            if picked or len(text) <= 32:
+                return block or content
+            text = text[:len(text) // 2] + " [truncated]"
     return block or content
 
 
@@ -384,7 +420,11 @@ def attach_evidence(content: str, requests: list[dict], retained: str, counter, 
     Unlike the summary text, none of these blocks can be rewritten by the model,
     so each is added only while the checkpoint still fits its reserved budget.
     """
-    with_quotes = quote_block(content, requests, counter, limit, keep)
+    if working_set:
+        # Reserve space before fitting the lower-priority prose summary.
+        while content and counter.count([BasicContextBuilder.summary_message(content)]) > limit // 2:
+            content = content[:len(content) // 2]
+    with_quotes = quote_block(content, requests, counter, limit, min(keep, 2) if working_set else keep)
     with_ws = working_set_block(with_quotes, list(working_set or ()), counter, limit)
     return retained_block(with_ws, retained, counter, limit)
 

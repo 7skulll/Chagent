@@ -101,6 +101,81 @@ class RunStateTests(unittest.IsolatedAsyncioTestCase):
         self.runner.context_manager.prepare = prepare
         return states
 
+    async def run_m2(self, actions, request="repair", max_turns=8):
+        from chagent.domain.messages import TextContent
+        from chagent.domain.usage import Usage
+        self.requests = []
+
+        async def stream(model_request):
+            self.requests.append(deepcopy(model_request))
+            if model_request.purpose == "diff_critic":
+                block = TextContent('{"verdict":"pass","issues":[]}')
+            else:
+                block = actions.pop(0) if actions else TextContent("done")
+            reason = "toolUse" if isinstance(block, ToolCall) else "stop"
+            yield StartEvent(AssistantMessage([], "fake", "test", "test", 0, "pending"))
+            yield DoneEvent(reason, AssistantMessage([block], "fake", "test", "test", 1, reason,
+                                                     usage=Usage(10, 3, 0, 0, 13)))
+
+        runner = create_demo_runner(self.database, allow_host_commands=True, max_turns=max_turns,
+                                    memory_policy=MemoryPolicy(enabled=False))
+        runner.unified = True
+        runner.client.stream = stream
+        result = await runner.run(self.session, request)
+        events = await runner.runs.events(result.run_id)
+        self.verification, = [e["payload"] for e in events if e["type"] == "verification_outcome"]
+        self.assertEqual(result.verification_outcome, self.verification["verification_outcome"])
+        return result
+
+    async def test_m2_partial_persisted_after_two_blocks(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, CHAGENT_DIFF_CRITIC="on"):
+            result = await self.run_m2([ToolCall("w", "write_file", {"path": "价格 1.py", "content": "x=1\n"*32})])
+        self.assertEqual(len(self.requests), 4)
+        self.assertEqual(self.verification["dirty_files"], ["价格 1.py"])
+        self.assertEqual(result.verification_outcome, "completed_partial")
+        history = await self.runner.conversations.messages(self.session)
+        self.assertIn("completed_partial", history[-1].message.content[0].text)
+        self.assertIn("completed_partial", result.message.content[-1].text)
+
+    async def test_m2_unresolved_failure_persists_exit_code(self):
+        (Path(self.temporary.name) / "test_bad.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n def test_bad(self): self.fail()\n")
+        result = await self.run_m2([ToolCall("t", "run_tests", {"suite": "unittest"})])
+        self.assertEqual(result.verification_outcome, "verification_failed")
+        self.assertEqual(self.verification["failures"][0]["exit_code"], 1)
+        self.assertIn("test_bad", str(self.verification["failures"][0]["tests"]))
+
+    async def test_m2_waiver_and_frozen_prefix(self):
+        root = Path(self.temporary.name)
+        (root / "AGENTS.md").write_text("old convention")
+        result = await self.run_m2([ToolCall("w", "write_file", {"path": "AGENTS.md", "content": "new convention",
+                                                                  "overwrite": True}),
+                                    ToolCall("w2", "write_file", {"path": "test.py", "content": "x=1"})],
+                                   "修改，跳过测试")
+        self.assertEqual(len(self.requests), 3)
+        self.assertTrue(self.verification["user_waived_verification"])
+        self.assertEqual(result.verification_outcome, "unverifiable")
+        self.assertTrue(all("old convention" in r.messages[0].text() for r in self.requests))
+        await self.run_m2([])
+        self.assertIn("new convention", self.requests[0].messages[0].text())
+
+    async def test_m2_critic_accounting_and_clean_history(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, CHAGENT_DIFF_CRITIC="on"):
+            result = await self.run_m2([ToolCall("w", "write_file", {"path": "foo.py", "content": "a=1\n"*31}),
+                                        ToolCall("c", "exec_command", {"cmd": "python3 -m py_compile foo.py"})])
+        self.assertEqual(result.verification_outcome, "completed_verified")
+        self.assertEqual(self.requests[-1].purpose, "diff_critic")
+        self.assertEqual(len(self.requests[-1].messages), 2)
+        async with self.database.connection() as conn:
+            rows = await (await conn.execute(
+                "SELECT status, response FROM model_calls WHERE request->>'purpose'='diff_critic'")).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "completed")
+        self.assertEqual(rows[0]["response"]["usage"]["total_tokens"], 13)
+        self.assertNotIn("verdict", str(await self.runner.conversations.messages(self.session)))
+
     async def test_unified_repair_rechecks_real_failure_before_reporting(self):
         """A scripted client exercises real tools, storage and turn advice."""
         from chagent.domain.messages import TextContent, ToolResultMessage

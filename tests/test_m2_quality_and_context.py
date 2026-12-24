@@ -247,3 +247,223 @@ class M2DiffCriticTests(unittest.IsolatedAsyncioTestCase):
             excerpt = collect_diff_excerpt(root, ["a.py"])
             self.assertIn("=== a.py ===", excerpt)
             self.assertIn("print(1)", excerpt)
+
+
+class M2RegressionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.plan = WorkPlan()
+        self.registry = create_builtin_registry(mode="code", allow_host_commands=True)
+
+    def observe(self, name, args, details, error=False):
+        call, result = M2CompletionGateTests._step(name, args=args, details=details, error=error)
+        self.plan.observe([call], [result], self.registry)
+
+    def status(self):
+        return self.plan.outcome(self.registry)["verification_outcome"]
+
+    def test_paths_and_reverification(self):
+        for name in ["定价.py", "my file.py", "x" * 120 + ".py"]:
+            self.observe("edit_file", {"path": name}, {})
+            self.assertIn(name, self.plan.dirty_files)
+            self.assertEqual(self.status(), "completed_partial")
+            self.assertNotIn(name, self.plan.next_step)
+            self.observe("run_tests", {}, {"suite": "pytest", "exit_code": 0, "counts": {"passed": 2}})
+            self.assertEqual(self.status(), "completed_verified")
+        self.observe("edit_file", {"path": "new.py"}, {})
+        self.assertEqual(self.plan.last_test_summary, "")
+        self.assertEqual(self.status(), "completed_partial")
+
+    def test_all_scope_and_unrelated_success(self):
+        for selection in ["a", "b"]:
+            self.observe("run_tests", {"selection": selection}, {"suite": "pytest", "exit_code": 1}, True)
+        for suite, selection in [("unittest", ""), ("pytest", "c"), ("pytest", "a")]:
+            self.observe("run_tests", {"selection": selection}, {"suite": suite, "exit_code": 0,
+                                                               "counts": {"passed": 1}})
+            self.assertEqual(self.status(), "verification_failed")
+        self.observe("run_tests", {}, {"suite": "pytest", "exit_code": 0, "counts": {"passed": 2}})
+        self.assertEqual(self.status(), "completed_verified")
+        self.assertFalse(self.plan.failed_tests)
+
+    def test_denied_missing_and_skipped(self):
+        from chagent.agent.work_plan import user_waived
+        self.assertTrue(user_waived("修复，别跑测试。"))
+        self.assertTrue(user_waived("Skip tests."))
+        self.assertFalse(user_waived("Do not skip tests."))
+        for details in [{"execution_started": False}, {"exit_code": 127}, {"timed_out": True}]:
+            self.plan = WorkPlan()
+            self.observe("edit_file", {"path": "x.py"}, {})
+            self.observe("run_tests", {}, details, True)
+            self.assertIsNone(self.plan.completion_gate_message(self.registry, remaining_turns=8))
+            self.assertEqual(self.status(), "unverifiable")
+
+    def test_equivalent_check_must_cover_dirty_paths(self):
+        self.observe("edit_file", {"path": "x.py"}, {})
+        for cmd in ["echo ok", "python -m py_compile z.py", "python -m py_compile x.py || true"]:
+            self.observe("exec_command", {"cmd": cmd}, {"exit_code": 0})
+            self.assertEqual(self.status(), "completed_partial")
+        self.observe("exec_command", {"cmd": "python -m py_compile x.py"}, {"exit_code": 0})
+        self.assertEqual(self.status(), "completed_verified")
+
+    def test_external_positive_counts(self):
+        from chagent.tools.tests_runner import summarize_external
+        for suite, text in {"go": "--- PASS: TestSum (0.01s)", "npm": "Tests: 1 passed, 1 total",
+                            "gradle": "CalculatorTest > adds PASSED",
+                            "maven": "Tests run: 2, Failures: 0, Errors: 0, Skipped: 1",
+                            "cargo": "test result: ok. 1 passed; 0 failed;"}.items():
+            self.assertEqual(summarize_external(suite, text)["passed"], 1)
+            self.assertFalse(summarize_external(suite, "BUILD SUCCESS").get("passed"))
+
+    def test_agents_safe_hierarchy(self):
+        workspace = self.root / "repo"
+        child = workspace / "pkg"
+        child.mkdir(parents=True)
+        agents = workspace / "AGENTS.md"
+        secret = self.root / "secret"
+        secret.write_text("outside")
+        os.link(secret, agents)
+        self.assertIsNone(load_agents_md(workspace))
+        agents.unlink()
+        os.mkfifo(agents)
+        fd = os.open(agents, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            self.assertIsNone(load_agents_md(workspace))
+        finally:
+            os.close(fd)
+        agents.unlink()
+        agents.write_text("root instructions")
+        (child / "AGENTS.md").write_text("child instructions")
+        block = load_agents_md(workspace, subdirectory="pkg")
+        self.assertLess(block.index("child instructions"), block.index("root instructions"))
+        self.assertNotIn("child instructions", load_agents_md(workspace))
+        (child / "AGENTS.md").write_text("文" * 10000)
+        self.assertLessEqual(len(load_agents_md(workspace, subdirectory="pkg").encode()), 8192)
+        with self.assertRaises(PermissionError):
+            load_agents_md(workspace, subdirectory="..")
+
+    def test_repo_map_unified_and_500_files(self):
+        from chagent.tools.sandbox import Sandbox, SandboxSettings
+        sandbox = Sandbox(SandboxSettings(mode="off", network=True, writable_workspace=True, containerized=True))
+        self.addCleanup(sandbox.close)
+        options = dict(mode="work", unified=True, sandbox=sandbox, containerized=True, allow_host_commands=True)
+        self.assertTrue(create_builtin_registry(**options).get("repo_map").read_only)
+        with patch.dict(os.environ, CHAGENT_REPO_MAP="off"):
+            self.assertIsNone(create_builtin_registry(**options).get("repo_map"))
+        for n in range(500):
+            (self.root / f"工程{n:03}.py").write_text("def 价格(x): return x")
+        start = monotonic()
+        rendered = build_repo_map(self.root, max_chars=12000)
+        self.assertLess(monotonic() - start, .150)
+        self.assertIn("价格", rendered)
+        self.assertIn("/500 source files", rendered)
+        self.assertNotIn("budget reached", rendered)
+        self.assertLessEqual(len(rendered.encode()), 1500)
+
+    def test_checkpoint_replays_latest_versions_and_failure_scopes(self):
+        from chagent.context.compactor import refresh_working_set
+        from chagent.tools.context import FileVersionTracker
+        run = uuid4()
+        history = []
+        tracker = FileVersionTracker()
+        counter = HeuristicTokenCounter()
+        def add(tool, text, error=False, **details):
+            seq = len(history) + 1
+            msg = ToolResultMessage(str(seq), tool, [TextContent(text)], error, seq, details=details)
+            history.append(StoredMessage(uuid4(), seq, msg, run))
+        def project(previous):
+            return refresh_working_set(previous, history, run, tracker, counter, 1800, 2)
+        tracker.record("a.py", "1")
+        add("edit_file", "+old diff", path="a.py", sha256="1")
+        add("run_tests", "AssertionError" + "z"*6000 + "inner frame", True,
+            suite="pytest", selection="one", exit_code=1)
+        first = project("body")
+        for marker in ("a.py", "old diff", "AssertionError", "inner frame"):
+            self.assertIn(marker, first)
+        tracker.record("a.py", "2")
+        self.assertNotIn("old diff", project(first))
+        add("edit_file", "+new diff", path="a.py", sha256="2")
+        add("run_tests", "ok", suite="pytest", exit_code=0, counts={"passed": 2})
+        second = project(first)
+        self.assertNotIn("old diff", second)
+        self.assertNotIn("AssertionError", second)
+        self.assertIn("new diff", second)
+
+    async def test_critic_propagates_cancellation(self):
+        import asyncio
+        class Cancel:
+            async def stream(self, request):
+                raise asyncio.CancelledError
+                yield
+        with self.assertRaises(asyncio.CancelledError):
+            await run_diff_critic(Cancel(), Model("critic", "local", "fake", 4096, 512),
+                                  user_request="repair", diff_text="+change", test_summary="ok")
+
+    def test_critic_tracks_untracked_alongside_tracked(self):
+        import subprocess
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+        git("init")
+        path = self.root / "a.py"
+        path.write_text("old\n")
+        git("add", "a.py")
+        git("-c", "user.email=test@example.invalid", "-c", "user.name=test", "-c", "commit.gpgsign=false",
+            "commit", "-m", "fixture")
+        path.write_text("changed\n")
+        (self.root / "b.py").write_text("new file\n")
+        text = collect_diff_excerpt(self.root, ["a.py", "b.py"])
+        self.assertIn("-old", text)
+        self.assertIn("+changed", text)
+        self.assertIn("new file", text)
+
+    def test_budget_prioritizes_correction_and_original_request(self):
+        from chagent.context.builder import BasicContextBuilder
+        counter = HeuristicTokenCounter()
+        requests = [{"sequence": i, "text": t} for i, t in enumerate(["original goal", "detour", "latest fix"])]
+        content = attach_evidence("summary", requests, "noise" * 500, counter, 350, keep=3,
+                                  working_set=["Latest failing verification (run_tests):\n" +
+                                               "AssertionError" + "x"*3000 + "bad line", "Modified files:\n- a.py"])
+        self.assertIn("latest fix", content)
+        self.assertIn("original goal", content)
+        self.assertIn("bad line", content)
+        self.assertNotIn("noise", content)
+        self.assertLessEqual(counter.count([BasicContextBuilder.summary_message(content)]), 350)
+
+    def test_missing_test_tool_and_budget_terminal(self):
+        self.observe("write_file", {"path": "a.py", "content": "x=1"}, {})
+        empty = ToolRegistry()
+        self.assertIsNone(self.plan.completion_gate_message(empty, remaining_turns=5))
+        self.assertEqual(self.plan.outcome(empty)["reason"], "tool_unavailable")
+        for reason in ("turn_limit", "run_timeout", "context_budget_exhausted"):
+            self.assertEqual(self.plan.outcome(self.registry, reason)["verification_outcome"], "unverifiable")
+
+    def test_zero_tests_and_nonzero_exits_never_pass(self):
+        self.observe("write_file", {"path": "a.py", "content": "x=1"}, {})
+        self.observe("run_tests", {}, {"suite": "pytest", "counts": {"passed": 0}, "exit_code": 5}, True)
+        self.assertEqual(self.status(), "completed_partial")
+        self.assertIn("syntax check", self.plan.completion_gate_message(self.registry, remaining_turns=4))
+        self.observe("run_tests", {}, {"suite": "pytest", "counts": {"passed": 2}, "exit_code": 1})
+        self.assertEqual(self.status(), "verification_failed")
+        self.observe("run_tests", {}, {"suite": "pytest", "counts": {"passed": 2, "errors": 1}, "exit_code": 0})
+        self.assertEqual(self.status(), "verification_failed")
+
+    def test_gradle_reports_exclude_stale_and_skipped(self):
+        from chagent.tools.workspace import WorkspaceFS
+        from chagent.tools.tests_runner import gradle_report_counts
+        reports = self.root / "build/test-results/test"
+        reports.mkdir(parents=True)
+        path = reports / "TEST-example.xml"
+        path.write_text('<testsuite tests="3" skipped="2" failures="0" errors="0"></testsuite>')
+        fs = WorkspaceFS(self.root)
+        self.assertEqual(gradle_report_counts(fs, 0)["passed"], 1)
+        self.assertEqual(gradle_report_counts(fs, path.stat().st_mtime_ns + 1)["passed"], 0)
+
+    def test_shell_test_requires_counts_and_correct_workdir(self):
+        self.observe("write_file", {"path": "app.py", "content": "x=1"}, {})
+        self.observe("exec_command", {"cmd": "python3 -m py_compile app.py", "workdir": "other"}, {"exit_code": 0})
+        self.assertEqual(self.status(), "completed_partial")
+        self.observe("exec_command", {"cmd": "pytest -q"}, {"exit_code": 0, "output": "no tests ran"})
+        self.assertEqual(self.status(), "completed_partial")
+        self.observe("exec_command", {"cmd": "pytest -q"}, {"exit_code": 0, "output": "3 passed in 0.45s"})
+        self.assertEqual(self.status(), "completed_verified")

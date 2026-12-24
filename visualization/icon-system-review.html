@@ -1,0 +1,1956 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chagent 全局图标系统重新设计 · 视觉评审稿（A / B / C 方案对比）</title>
+  <style>
+    :root {
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+      /* Chagent 品牌体系：石墨黑 · 暖白 · 朱红 */
+      --bg-page: #F6F5F1;
+      --bg-card: #FFFFFF;
+      --bg-surface: #F8F8F5;
+      --bg-surface-2: #EFEEE9;
+      --bg-surface-3: #E5E4DE;
+      --bg-rail: #EFEFE9;
+      --line: #E2E1DB;
+      --line-soft: #ECEBE5;
+      --line-strong: #C9C8C0;
+
+      --ink: #1F1F1D;        /* 石墨黑 */
+      --ink-2: #4A4A45;      /* 次级石墨 */
+      --ink-3: #74746D;      /* 默认图标石墨灰 */
+      --ink-4: #A1A199;      /* 禁用/弱化 */
+
+      --vermilion: #C93D2B;       /* 朱红品牌主强调 */
+      --vermilion-hover: #B13222;
+      --vermilion-soft: #FBF0EE;
+      --vermilion-line: #ECCAC4;
+
+      /* 克制的 IDE 文件类型色板（低饱和，非彩虹） */
+      --ft-py: #43647D;
+      --ft-js: #8B6F2B;
+      --ft-ts: #3A5E82;
+      --ft-md: #484843;
+      --ft-json: #7A5F3E;
+      --ft-html: #A34A38;
+      --ft-css: #3B6B6B;
+      --ft-sql: #55577D;
+      --ft-img: #456B52;
+      --ft-doc: #64645E;
+
+      --r-1: 6px;
+      --r-2: 8px;
+      --r-3: 12px;
+      --r-4: 16px;
+      --shadow-1: 0 1px 2px rgba(25, 25, 22, 0.05);
+      --shadow-2: 0 6px 24px rgba(25, 25, 22, 0.07);
+    }
+
+    body.surface-pure { --bg-page: #FFFFFF; --bg-card: #FFFFFF; --bg-surface: #FAFAFA; }
+    body.surface-dark {
+      --bg-page: #181817;
+      --bg-card: #21211F;
+      --bg-surface: #252522;
+      --bg-surface-2: #2E2E2B;
+      --bg-surface-3: #383834;
+      --bg-rail: #1C1C1A;
+      --line: #33332F;
+      --line-soft: #2A2A27;
+      --line-strong: #4A4A44;
+      --ink: #F2F1EC;
+      --ink-2: #C8C7C0;
+      --ink-3: #96958D;
+      --ink-4: #65655E;
+      --vermilion: #E0523F;
+      --vermilion-hover: #EB6553;
+      --vermilion-soft: rgba(224, 82, 63, 0.14);
+      --vermilion-line: rgba(224, 82, 63, 0.34);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: var(--ink);
+      background: var(--bg-page);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    svg { display: block; flex-shrink: 0; }
+    button { font: inherit; color: inherit; cursor: pointer; border: 0; background: transparent; padding: 0; }
+    button:focus-visible { outline: 2px solid var(--vermilion); outline-offset: 2px; }
+
+    /* Sticky Top Review Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: color-mix(in srgb, var(--bg-card) 92%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--line);
+      padding: 12px 24px;
+    }
+    .topbar-inner {
+      max-width: 1360px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-mark {
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+      background: var(--ink);
+      color: var(--bg-card);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: -0.02em;
+      position: relative;
+    }
+    .brand-mark::after {
+      content: "";
+      position: absolute;
+      top: 3px;
+      right: 3px;
+      width: 5px;
+      height: 5px;
+      border-radius: 1px;
+      background: var(--vermilion);
+    }
+    .brand-title h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.015em;
+    }
+    .brand-title .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--vermilion-soft);
+      color: var(--vermilion);
+      border: 1px solid var(--vermilion-line);
+    }
+
+    .topbar-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .nav-links {
+      display: flex;
+      gap: 4px;
+      background: var(--bg-surface-2);
+      padding: 3px;
+      border-radius: 8px;
+    }
+    .nav-links a {
+      text-decoration: none;
+      color: var(--ink-2);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 6px;
+      transition: background 120ms, color 120ms;
+    }
+    .nav-links a:hover { background: var(--bg-card); color: var(--ink); }
+
+    .seg-group {
+      display: inline-flex;
+      background: var(--bg-surface-2);
+      padding: 3px;
+      border-radius: 8px;
+      gap: 2px;
+    }
+    .seg-btn {
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-2);
+      transition: all 120ms;
+    }
+    .seg-btn:hover { color: var(--ink); }
+    .seg-btn.active {
+      background: var(--bg-card);
+      color: var(--ink);
+      box-shadow: var(--shadow-1);
+    }
+
+    /* Main Container */
+    .container {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 28px 24px 72px;
+      display: flex;
+      flex-direction: column;
+      gap: 36px;
+    }
+
+    /* Direction Summary Cards */
+    .scheme-overview {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .scheme-card {
+      background: var(--bg-card);
+      border: 1px solid var(--line);
+      border-radius: var(--r-3);
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: var(--shadow-1);
+    }
+    .scheme-card.highlight {
+      border-color: var(--vermilion-line);
+      background: linear-gradient(180deg, var(--vermilion-soft) 0%, var(--bg-card) 48%);
+    }
+    .scheme-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .scheme-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--bg-surface-2);
+      color: var(--ink-2);
+    }
+    .scheme-card.highlight .scheme-tag {
+      background: var(--vermilion);
+      color: #fff;
+    }
+    .scheme-card h2 {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+    .scheme-card p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--ink-2);
+      line-height: 1.55;
+    }
+    .scheme-specs {
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 1px solid var(--line-soft);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-3);
+    }
+    .scheme-specs span {
+      background: var(--bg-surface);
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--line-soft);
+    }
+
+    /* Section Shell */
+    .section {
+      background: var(--bg-card);
+      border: 1px solid var(--line);
+      border-radius: var(--r-4);
+      padding: 24px;
+      box-shadow: var(--shadow-1);
+    }
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 16px;
+      margin-bottom: 20px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+    .section-head h2 {
+      margin: 0 0 4px;
+      font-size: 17px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+    .section-head p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--ink-3);
+    }
+
+    /* Section 1: Core Matrix Table (Actual 16 / 18 / 20 / 22 px) */
+    .matrix-wrap { overflow-x: auto; }
+    .matrix-table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 980px;
+    }
+    .matrix-table th {
+      text-align: left;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink-3);
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg-surface);
+      position: sticky;
+      top: 0;
+    }
+    .matrix-table td {
+      padding: 12px;
+      border-bottom: 1px solid var(--line-soft);
+      vertical-align: middle;
+    }
+    .matrix-table tr:hover td { background: color-mix(in srgb, var(--bg-surface) 65%, transparent); }
+    .icon-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 150px;
+    }
+    .icon-meta strong { font-size: 13px; font-weight: 600; color: var(--ink); }
+    .icon-meta code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-3);
+    }
+    .icon-meta .note { font-size: 11px; color: var(--ink-3); }
+
+    .size-strip {
+      display: flex;
+      align-items: flex-end;
+      gap: 14px;
+    }
+    .size-cell {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+    }
+    .size-box {
+      display: grid;
+      place-items: center;
+      border-radius: 6px;
+      color: var(--ink);
+      transition: background 120ms, color 120ms;
+      position: relative;
+    }
+    .show-grid .size-box {
+      outline: 1px dashed var(--line-strong);
+      background: var(--bg-surface);
+    }
+    .size-cell span {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--ink-4);
+      line-height: 1;
+    }
+    .old-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      color: var(--ink-3);
+      font-size: 12px;
+    }
+    .old-text-chip {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--bg-surface-2);
+      border: 1px solid var(--line);
+      color: var(--ink-3);
+      font-family: var(--font-mono);
+    }
+    .col-a { border-left: 1px solid var(--line-soft); }
+    .col-b { border-left: 1px solid var(--line-soft); }
+    .col-c { border-left: 1px solid var(--line-soft); background: color-mix(in srgb, var(--vermilion-soft) 28%, transparent); }
+
+    /* Section 2: Interactive States */
+    .states-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .state-card {
+      border: 1px solid var(--line);
+      border-radius: var(--r-3);
+      padding: 16px;
+      background: var(--bg-surface);
+    }
+    .state-card h3 {
+      margin: 0 0 12px;
+      font-size: 13px;
+      font-weight: 650;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .state-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .state-row {
+      display: grid;
+      grid-template-columns: 74px repeat(4, 1fr);
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--ink-3);
+    }
+    .demo-btn {
+      width: 38px;
+      height: 38px;
+      border-radius: 9px;
+      display: grid;
+      place-items: center;
+      margin: 0 auto;
+      position: relative;
+      transition: background 120ms, color 120ms, box-shadow 120ms;
+    }
+    .show-hit .demo-btn::after {
+      content: "";
+      position: absolute;
+      inset: -3px;
+      border: 1px dashed var(--vermilion);
+      border-radius: 11px;
+      opacity: 0.55;
+      pointer-events: none;
+    }
+    .demo-btn.st-default { color: var(--ink-3); background: transparent; }
+    .demo-btn.st-hover { color: var(--ink); background: var(--bg-surface-2); }
+    .demo-btn.st-selected {
+      color: var(--vermilion);
+      background: var(--vermilion-soft);
+      box-shadow: inset 0 0 0 1px var(--vermilion-line);
+    }
+    .demo-btn.st-disabled { color: var(--ink-4); opacity: 0.45; cursor: not-allowed; }
+    .state-col-head {
+      text-align: center;
+      font-size: 11px;
+      color: var(--ink-3);
+      font-weight: 500;
+    }
+
+    /* Section 3: Upload Icon Spotlight */
+    .upload-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .upload-card {
+      border: 1px solid var(--line);
+      border-radius: var(--r-3);
+      padding: 16px;
+      background: var(--bg-surface);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .upload-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .upload-card-head strong { font-size: 13px; }
+    .upload-loupe {
+      height: 92px;
+      border-radius: var(--r-2);
+      background: var(--bg-card);
+      border: 1px solid var(--line-soft);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 24px;
+      position: relative;
+    }
+    .upload-loupe .loupe-24 {
+      width: 56px;
+      height: 56px;
+      border-radius: 8px;
+      border: 1px dashed var(--line);
+      display: grid;
+      place-items: center;
+      color: var(--ink);
+    }
+    .upload-loupe .loupe-real {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--ink-3);
+    }
+    .upload-states-bar {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .upload-state-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 6px;
+      border-radius: 8px;
+      background: var(--bg-card);
+      border: 1px solid var(--line-soft);
+      font-size: 11px;
+      color: var(--ink-3);
+    }
+    .upload-pill-btn {
+      width: 38px;
+      height: 38px;
+      border-radius: 9px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      color: var(--ink-3);
+      transition: all 120ms;
+    }
+    .upload-pill-btn.is-hover {
+      background: var(--bg-surface-2);
+      color: var(--ink);
+    }
+    .upload-pill-btn.is-attached {
+      width: auto;
+      padding: 0 10px;
+      gap: 5px;
+      background: var(--vermilion-soft);
+      color: var(--vermilion);
+      border: 1px solid var(--vermilion-line);
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+    .upload-dot {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--vermilion);
+    }
+
+    /* Section 4: Folder States & 10 File Types */
+    .ide-showcase-grid {
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 20px;
+    }
+    .sub-panel {
+      border: 1px solid var(--line);
+      border-radius: var(--r-3);
+      padding: 16px;
+      background: var(--bg-surface);
+    }
+    .sub-panel h3 {
+      margin: 0 0 12px;
+      font-size: 13px;
+      font-weight: 650;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .folder-state-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .folder-demo-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 10px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      color: var(--ink-2);
+      background: var(--bg-card);
+      border: 1px solid transparent;
+    }
+    .folder-demo-row.is-hover { background: var(--bg-surface-2); color: var(--ink); }
+    .folder-demo-row.is-selected {
+      background: var(--vermilion-soft);
+      color: var(--ink);
+      border-color: var(--vermilion-line);
+      font-weight: 550;
+    }
+    .folder-demo-row .tag-right {
+      margin-left: auto;
+      font-size: 10.5px;
+      color: var(--ink-3);
+      font-family: var(--font-mono);
+    }
+    .ft-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .ft-card {
+      background: var(--bg-card);
+      border: 1px solid var(--line-soft);
+      border-radius: 9px;
+      padding: 12px 10px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 7px;
+      text-align: center;
+    }
+    .ft-card .ft-sizes {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .ft-card strong { font-size: 12px; font-weight: 600; color: var(--ink); }
+    .ft-card code { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-3); }
+
+    /* Section 5: Real Chagent UI Context Simulation */
+    .context-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .app-sim {
+      display: grid;
+      grid-template-columns: 54px 218px 1fr 310px;
+      height: 560px;
+      border: 1px solid var(--line-strong);
+      border-radius: 14px;
+      overflow: hidden;
+      background: var(--bg-card);
+      box-shadow: var(--shadow-2);
+    }
+    /* Sim Rail */
+    .sim-rail {
+      background: var(--bg-rail);
+      border-right: 1px solid var(--line-soft);
+      padding: 12px 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .sim-rail-group {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+    .sim-rail-btn {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      color: var(--ink-3);
+      transition: all 120ms;
+    }
+    .sim-rail-btn:hover { background: var(--bg-surface-3); color: var(--ink); }
+    .sim-rail-btn.active { background: var(--bg-card); color: var(--vermilion); box-shadow: var(--shadow-1); }
+    .sim-avatar {
+      width: 26px;
+      height: 26px;
+      border-radius: 999px;
+      background: var(--ink);
+      color: var(--bg-card);
+      display: grid;
+      place-items: center;
+      font-size: 11px;
+      font-weight: 650;
+      margin-top: 4px;
+    }
+
+    /* Sim Sidebar */
+    .sim-sidebar {
+      background: var(--bg-surface);
+      border-right: 1px solid var(--line-soft);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .sim-side-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 4px 6px;
+    }
+    .sim-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+    .sim-ghost {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      color: var(--ink-3);
+    }
+    .sim-ghost:hover { background: var(--bg-surface-2); color: var(--ink); }
+    .sim-new-chat {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      height: 34px;
+      padding: 0 9px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 550;
+      color: var(--ink);
+      background: var(--bg-card);
+      border: 1px solid var(--line);
+      box-shadow: var(--shadow-1);
+    }
+    .sim-new-chat:hover { background: var(--bg-surface-2); }
+    .sim-section-lbl {
+      padding: 10px 6px 2px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-3);
+    }
+    .sim-ws-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 550;
+      color: var(--ink-2);
+    }
+    .sim-session {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 6px 6px 24px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
+    .sim-session.active { background: var(--bg-surface-3); color: var(--ink); font-weight: 550; }
+    .sim-session:hover { background: var(--bg-surface-2); }
+    .sim-more {
+      width: 24px;
+      height: 24px;
+      border-radius: 5px;
+      display: grid;
+      place-items: center;
+      color: var(--ink-3);
+    }
+    .sim-more:hover { background: var(--bg-surface-3); color: var(--ink); }
+    .sim-side-foot {
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 1px solid var(--line-soft);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11.5px;
+      color: var(--ink-3);
+      padding-left: 6px;
+    }
+
+    /* Sim Chat */
+    .sim-chat {
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-card);
+      min-width: 0;
+    }
+    .sim-tabbar {
+      height: 48px;
+      padding: 0 12px;
+      border-bottom: 1px solid var(--line-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .sim-tabbar-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      margin-right: auto;
+      margin-left: 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sim-messages {
+      flex: 1;
+      padding: 18px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      overflow-y: auto;
+    }
+    .sim-msg-user {
+      align-self: flex-end;
+      background: var(--bg-surface-2);
+      padding: 9px 14px;
+      border-radius: 12px 12px 4px 12px;
+      font-size: 13px;
+      max-width: 82%;
+    }
+    .sim-msg-ai {
+      font-size: 13px;
+      line-height: 1.65;
+      color: var(--ink);
+    }
+    .sim-msg-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 8px;
+    }
+    .sim-msg-act {
+      height: 28px;
+      padding: 0 7px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      color: var(--ink-3);
+    }
+    .sim-msg-act:hover { background: var(--bg-surface-2); color: var(--ink); }
+
+    /* Sim Composer */
+    .sim-dock {
+      padding: 8px 20px 16px;
+    }
+    .sim-attachments {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .sim-att-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border-radius: 7px;
+      background: var(--bg-surface);
+      border: 1px solid var(--line);
+      font-size: 11.5px;
+      color: var(--ink-2);
+    }
+    .sim-composer {
+      border: 1px solid var(--line-strong);
+      border-radius: 14px;
+      padding: 10px 12px 8px;
+      background: var(--bg-card);
+      box-shadow: var(--shadow-1);
+    }
+    .sim-composer-input {
+      font-size: 13px;
+      color: var(--ink-3);
+      min-height: 36px;
+    }
+    .sim-composer-bar {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 6px;
+    }
+    .sim-comp-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--ink-3);
+      position: relative;
+    }
+    .sim-comp-btn:hover { background: var(--bg-surface-2); color: var(--ink); }
+    .sim-comp-btn.has-files {
+      color: var(--ink);
+      background: var(--bg-surface-2);
+    }
+    .sim-comp-btn.has-files .att-badge {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      min-width: 14px;
+      height: 14px;
+      padding: 0 3px;
+      border-radius: 999px;
+      background: var(--vermilion);
+      color: #fff;
+      font-size: 9.5px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+    }
+    .sim-send {
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      background: var(--ink);
+      color: var(--bg-card);
+      display: grid;
+      place-items: center;
+      margin-left: 6px;
+    }
+    .sim-send:hover { background: var(--vermilion); color: #fff; }
+    .sim-stop {
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      background: var(--vermilion-soft);
+      color: var(--vermilion);
+      border: 1px solid var(--vermilion-line);
+      display: grid;
+      place-items: center;
+      margin-left: 4px;
+    }
+
+    /* Sim Right File Panel */
+    .sim-files {
+      background: var(--bg-surface);
+      border-left: 1px solid var(--line-soft);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .sim-files-head {
+      height: 48px;
+      padding: 0 12px;
+      border-bottom: 1px solid var(--line-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .sim-file-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+    .sim-tb-btn {
+      min-width: 30px;
+      height: 30px;
+      padding: 0 5px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--ink-3);
+      white-space: nowrap;
+      font-size: 11px;
+    }
+    .sim-tb-btn:hover { background: var(--bg-surface-2); color: var(--ink); }
+    .sim-old-sym {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      line-height: 1;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+    .sim-tree {
+      flex: 1;
+      padding: 8px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      font-size: 12.5px;
+    }
+    .sim-tree-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      height: 29px;
+      padding: 0 8px;
+      border-radius: 6px;
+      color: var(--ink-2);
+      cursor: pointer;
+    }
+    .sim-tree-item:hover { background: var(--bg-surface-2); color: var(--ink); }
+    .sim-tree-item.selected {
+      background: var(--vermilion-soft);
+      color: var(--ink);
+      font-weight: 550;
+    }
+    .sim-tree-item.indent-1 { padding-left: 22px; }
+    .sim-tree-item.indent-2 { padding-left: 38px; }
+    .sim-editor-tabs {
+      display: flex;
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line-soft);
+      background: var(--bg-card);
+    }
+    .sim-etab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 10px;
+      font-size: 11.5px;
+      border-right: 1px solid var(--line-soft);
+      color: var(--ink-2);
+    }
+    .sim-etab.active { background: var(--bg-surface); color: var(--ink); font-weight: 550; }
+    .sim-etab-close {
+      width: 20px;
+      height: 20px;
+      border-radius: 4px;
+      display: grid;
+      place-items: center;
+      color: var(--ink-3);
+    }
+    .sim-etab-close:hover { background: var(--bg-surface-3); color: var(--ink); }
+    .sim-editor-bar {
+      padding: 6px 10px;
+      background: var(--bg-card);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--ink-3);
+    }
+
+    /* Section 6: Spec Table */
+    .spec-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    .spec-table th, .spec-table td {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--line-soft);
+      text-align: left;
+    }
+    .spec-table th {
+      font-size: 11.5px;
+      color: var(--ink-3);
+      background: var(--bg-surface);
+    }
+    .spec-table code {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: var(--bg-surface-2);
+    }
+
+    @media (max-width: 1120px) {
+      .scheme-overview, .upload-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .states-grid { grid-template-columns: 1fr; }
+      .ide-showcase-grid { grid-template-columns: 1fr; }
+      .app-sim { grid-template-columns: 52px 1fr 280px; }
+      .sim-sidebar { display: none; }
+    }
+    @media (max-width: 720px) {
+      .scheme-overview, .upload-grid, .ft-grid { grid-template-columns: 1fr; }
+      .app-sim { grid-template-columns: 1fr; height: auto; }
+      .sim-rail, .sim-files { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-title">
+        <div class="brand-mark">C</div>
+        <div>
+          <h1>Chagent 全局图标系统重新设计 · 评审稿</h1>
+        </div>
+        <span class="badge">F4 视觉方向确认</span>
+      </div>
+
+      <div class="topbar-controls">
+        <nav class="nav-links" aria-label="评审章节">
+          <a href="#sec-matrix">22 核心图标矩阵</a>
+          <a href="#sec-states">交互状态</a>
+          <a href="#sec-upload">文件上传专项</a>
+          <a href="#sec-ide">文件夹与文件类型</a>
+          <a href="#sec-context">真实界面预览</a>
+          <a href="#sec-spec">尺寸规范</a>
+        </nav>
+
+        <div class="seg-group" role="group" aria-label="画布背景">
+          <button class="seg-btn active" data-surface="warm">暖白</button>
+          <button class="seg-btn" data-surface="pure">纯白</button>
+          <button class="seg-btn" data-surface="dark">石墨暗色</button>
+        </div>
+
+        <div class="seg-group" role="group" aria-label="辅助线">
+          <button class="seg-btn" id="toggle-grid">网格框</button>
+          <button class="seg-btn" id="toggle-hit">热区框</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 三套方向总览 -->
+    <section class="scheme-overview" aria-label="方案总览">
+      <article class="scheme-card">
+        <div class="scheme-card-head">
+          <span class="scheme-tag">OLD · 当前旧版</span>
+        </div>
+        <h2>现网混合图标</h2>
+        <p>来自 `index.html` 与 JS 文本符号：包含大脑轮廓、加号上传、纯字母 `S`、Unicode `■ / ⋯ / ▸ / ×` 及纯文字工具栏按钮，尺寸偏小（14–16px）且视觉重量不统一。</p>
+        <div class="scheme-specs">
+          <span>混用 SVG + 字符</span>
+          <span>14–16px</span>
+          <span>视觉重心分散</span>
+        </div>
+      </article>
+
+      <article class="scheme-card">
+        <div class="scheme-card-head">
+          <span class="scheme-tag">方案 A</span>
+        </div>
+        <h2>精密工业线性（偏 Zed / Linear）</h2>
+        <p>克制锐利的工程工具质感。直角与微倒角控制，方头端点（square/butt）与精确 miter 连接，18×18 紧凑光学网格，纯线框少填充，小尺寸下像素边缘极其干脆。</p>
+        <div class="scheme-specs">
+          <span>24×24 grid</span>
+          <span>linecap: square</span>
+          <span>linejoin: miter</span>
+          <span>工程极简</span>
+        </div>
+      </article>
+
+      <article class="scheme-card">
+        <div class="scheme-card-head">
+          <span class="scheme-tag">方案 B</span>
+        </div>
+        <h2>现代原生质感（偏 macOS）</h2>
+        <p>参考 Apple SF Symbols 光学平衡。连续圆角与柔和圆头端点（round），在文件夹、卡片、面板等闭合面引入 9%–12% 低饱和双色调填充，层次柔和耐看、亲和度高。</p>
+        <div class="scheme-specs">
+          <span>24×24 grid</span>
+          <span>linecap: round</span>
+          <span>双色微填充</span>
+          <span>桌面原生</span>
+        </div>
+      </article>
+
+      <article class="scheme-card highlight">
+        <div class="scheme-card-head">
+          <span class="scheme-tag">方案 C · Chagent 原创</span>
+        </div>
+        <h2>原创折角几何体系</h2>
+        <p>以 Chagent 建筑感 45° 品牌折角（chamfer）贯穿容器、编辑框、记忆索引卡、模块化技能与停止块，配合微结构切口与克制双层重量，与石墨黑 / 暖白 / 朱红高度统一。</p>
+        <div class="scheme-specs">
+          <span>24×24 grid</span>
+          <span>45° 品牌折角</span>
+          <span>建筑结构感</span>
+          <span>高辨识度</span>
+        </div>
+      </article>
+    </section>
+
+    <!-- 1. 22 核心图标 1:1 实际尺寸对比矩阵 -->
+    <section class="section" id="sec-matrix">
+      <div class="section-head">
+        <div>
+          <h2>一、22 个核心功能图标 · 实际尺寸对比（16px / 18px / 20px / 22px）</h2>
+          <p>全部按 1:1 CSS 像素直接渲染，非放大矢量展示。点击顶部「网格框」可检查 24×24 内部留白与光学重心；切换「暖白 / 纯白 / 石墨暗色」可检验 currentColor 对比度。</p>
+        </div>
+        <div class="seg-group" id="matrix-stroke-mode">
+          <button class="seg-btn active" data-stroke="optical">光学校正笔画（推荐）</button>
+          <button class="seg-btn" data-stroke="uniform">统一 1.65px</button>
+        </div>
+      </div>
+
+      <div class="matrix-wrap">
+        <table class="matrix-table">
+          <thead>
+            <tr>
+              <th>功能与设计要点</th>
+              <th>当前旧版</th>
+              <th class="col-a">方案 A · 精密工业线性（16 / 18 / 20 / 22px）</th>
+              <th class="col-b">方案 B · 现代原生质感（16 / 18 / 20 / 22px）</th>
+              <th class="col-c">方案 C · Chagent 原创折角（16 / 18 / 20 / 22px）</th>
+            </tr>
+          </thead>
+          <tbody id="matrix-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 2. 交互状态对比 -->
+    <section class="section" id="sec-states">
+      <div class="section-head">
+        <div>
+          <h2>二、交互状态对比（默认 / 悬停 / 选中 / 禁用）</h2>
+          <p>基于石墨灰默认态、深石墨悬停态与朱红选中态呈现真实控件观感；点击顶部「热区框」可查看 44px 触屏热区边界。</p>
+        </div>
+      </div>
+      <div class="states-grid" id="states-grid"></div>
+    </section>
+
+    <!-- 3. 文件上传图标专项优化 -->
+    <section class="section" id="sec-upload">
+      <div class="section-head">
+        <div>
+          <h2>三、高频操作专项：文件上传图标（35°–45° 斜向回形针）</h2>
+          <p>淘汰简单加号；采用自然弧度与清晰内外轮廓间距，保证 21–22px 视觉重量。展示默认（石墨灰）、悬停（加深+低对比底）、已添加附件（朱红计数状态反馈）。</p>
+        </div>
+      </div>
+      <div class="upload-grid" id="upload-grid"></div>
+    </section>
+
+    <!-- 4. 文件夹四态与 10 种文件类型 -->
+    <section class="section" id="sec-ide">
+      <div class="section-head">
+        <div>
+          <h2>四、IDE 级文件树：文件夹四态与 10 种文件类型图标</h2>
+          <p>文件夹区分默认关闭、展开、选中与悬停四态并引入低饱和局部填充；10 种文件类型具备独立几何轮廓与克制低饱和色板，避免彩虹式 IDE 风格。</p>
+        </div>
+        <div class="seg-group" id="ide-scheme-switch">
+          <button class="seg-btn active" data-ide-scheme="A">方案 A</button>
+          <button class="seg-btn" data-ide-scheme="B">方案 B</button>
+          <button class="seg-btn" data-ide-scheme="C">方案 C</button>
+        </div>
+      </div>
+
+      <div class="ide-showcase-grid">
+        <div class="sub-panel">
+          <h3><span>文件夹四态（18px）</span><span style="font-size:11px;color:var(--ink-3);font-weight:400">低饱和层级填充</span></h3>
+          <div class="folder-state-list" id="folder-states-list"></div>
+        </div>
+        <div class="sub-panel">
+          <h3><span>10 种文件类型（16px 与 17px 实寸）</span><span style="font-size:11px;color:var(--ink-3);font-weight:400">独立几何结构 · 非字母贴片</span></h3>
+          <div class="ft-grid" id="filetype-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 真实界面上下文模拟 -->
+    <section class="section" id="sec-context">
+      <div class="section-head">
+        <div>
+          <h2>五、真实界面上下文预览（导航栏 + 输入框 + 文件树）</h2>
+          <p>一键切换「旧版 / 方案 A / 方案 B / 方案 C」，在真实 Chagent 工作台比例与热区中直接对比辨识度、视觉重量与呼吸感。</p>
+        </div>
+        <div class="seg-group" id="context-scheme-switch">
+          <button class="seg-btn" data-ctx="OLD">当前旧版</button>
+          <button class="seg-btn" data-ctx="A">方案 A · 工业线性</button>
+          <button class="seg-btn" data-ctx="B">方案 B · 现代原生</button>
+          <button class="seg-btn active" data-ctx="C">方案 C · Chagent 折角</button>
+        </div>
+      </div>
+
+      <div class="app-sim" id="app-sim"></div>
+    </section>
+
+    <!-- 6. 尺寸与笔画规范表 -->
+    <section class="section" id="sec-spec">
+      <div class="section-head">
+        <div>
+          <h2>六、统一 SVG 尺寸与光学校正规范</h2>
+          <p>统一 <code>viewBox="0 0 24 24"</code> 与 <code>currentColor</code> 管理，根据实际渲染尺寸动态匹配笔画重量，杜绝等比例粗暴放大或缩小。</p>
+        </div>
+      </div>
+      <table class="spec-table">
+        <thead>
+          <tr>
+            <th>使用位置</th>
+            <th>SVG 尺寸</th>
+            <th>光学校正笔画</th>
+            <th>桌面热区</th>
+            <th>触屏热区</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>左侧主导航（Rail）</td><td><code>21–22px</code></td><td><code>1.65–1.8px</code></td><td><code>40–44px</code></td><td><code>≥ 44px</code></td></tr>
+          <tr><td>输入框上传（回形针）</td><td><code>21–22px</code></td><td><code>1.7–1.9px</code></td><td><code>36–40px</code></td><td><code>≥ 44px</code></td></tr>
+          <tr><td>输入框辅助操作（记忆/设置）</td><td><code>19–20px</code></td><td><code>1.6–1.8px</code></td><td><code>36–40px</code></td><td><code>≥ 44px</code></td></tr>
+          <tr><td>发送 / 停止按钮</td><td><code>18–20px</code></td><td><code>2.0px</code></td><td><code>36–40px</code></td><td><code>≥ 44px</code></td></tr>
+          <tr><td>文件面板工具栏</td><td><code>17–18px</code></td><td><code>1.5–1.7px</code></td><td><code>30–34px</code></td><td><code>≥ 44px</code></td></tr>
+          <tr><td>文件树文件夹</td><td><code>17–18px</code></td><td><code>1.5px</code></td><td>整行可点击</td><td>整行可点击</td></tr>
+          <tr><td>文件树文件类型</td><td><code>16–17px</code></td><td><code>1.4–1.6px</code></td><td>整行可点击</td><td>整行可点击</td></tr>
+          <tr><td>展开箭头（Chevron）</td><td><code>12–14px</code></td><td><code>1.6px</code></td><td><code>≥ 24px</code></td><td><code>≥ 44px</code></td></tr>
+          <tr><td>消息操作（复制/编辑/重试）</td><td><code>16–17px</code></td><td><code>1.5px</code></td><td><code>28–32px</code></td><td><code>≥ 44px</code></td></tr>
+          <tr><td>标签关闭（Close）</td><td><code>14–16px</code></td><td><code>1.6px</code></td><td><code>24–28px</code></td><td><code>≥ 44px</code></td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    // =========================================================================
+    // 22 Core Icons Metadata + Original SVG Paths for OLD / A / B / C
+    // All new icons strictly use 24x24 viewBox, currentColor, optical alignment.
+    // =========================================================================
+
+    const CORE_ICONS = [
+      { id: "upload", name: "文件上传", note: "35°–45° 斜向回形针，清晰内外间距" },
+      { id: "workspace", name: "工作区", note: "具有层次的打开式文件夹" },
+      { id: "folder-closed", name: "文件夹（关闭）", note: "精确折角结构，目录关闭态" },
+      { id: "folder-open", name: "文件夹（展开）", note: "展开式封面 + 低饱和层级填充" },
+      { id: "new-chat", name: "新会话", note: "带书写动作的方形编辑图标" },
+      { id: "search", name: "搜索", note: "光学重心平衡的放大镜" },
+      { id: "memory", name: "长期记忆", note: "分层归档索引页（彻底去除大脑图形）" },
+      { id: "skills", name: "技能管理", note: "模块化几何结构（替代纯字母 S）" },
+      { id: "settings", name: "设置", note: "精细机械齿轮 / 调节滑杆" },
+      { id: "file-panel", name: "文件面板", note: "清晰的左右分栏结构" },
+      { id: "new-file", name: "新建文件", note: "折角文件与小型加号组合" },
+      { id: "refresh", name: "刷新", note: "连续、自然的旋转箭头" },
+      { id: "delete", name: "删除", note: "简洁克制的垃圾桶轮廓" },
+      { id: "save", name: "保存", note: "简化的现代保存符号" },
+      { id: "copy", name: "复制", note: "错位叠放的两个矩形" },
+      { id: "send", name: "发送", note: "具有方向感的上箭头" },
+      { id: "stop", name: "停止", note: "高辨识度实心方形" },
+      { id: "more", name: "更多操作", note: "精确间距的水平三点" },
+      { id: "chevron", name: "展开与收起", note: "统一角度与笔画的 Chevron" },
+      { id: "focus", name: "专注模式", note: "对角扩展与还原符号" },
+      { id: "archive", name: "归档会话", note: "结构化归档盒" },
+      { id: "close", name: "标签关闭", note: "精确 45° 交叉关闭" }
+    ];
+
+    // Exact old icons extracted from src/chagent/web/static/index.html & JS
+    const OLD_ICONS = {
+      "upload": `<svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 5.5v13M5.5 12h13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+      "workspace": `<svg viewBox="0 0 24 24" width="18" height="18"><path d="M3.5 7A2.5 2.5 0 0 1 6 4.5h3.2c.7 0 1.4.3 1.9.8l1.2 1.2H18A2.5 2.5 0 0 1 20.5 9v8A2.5 2.5 0 0 1 18 19.5H6A2.5 2.5 0 0 1 3.5 17Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>`,
+      "folder-closed": `<span class="old-text-chip">▸ 字符</span>`,
+      "folder-open": `<span class="old-text-chip">▾ 字符</span>`,
+      "new-chat": `<svg viewBox="0 0 24 24" width="15" height="15"><path d="m4.5 16.4 10-10a2.1 2.1 0 0 1 3 3l-10 10-4 1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>`,
+      "search": `<svg viewBox="0 0 24 24" width="16" height="16"><circle cx="10.8" cy="10.8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m15.5 15.5 4 4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>`,
+      "memory": `<svg viewBox="0 0 24 24" width="18" height="18"><path d="M9.5 5.2A3.4 3.4 0 0 0 4 7.7a3.6 3.6 0 0 0 .4 5.3A3.5 3.5 0 0 0 9 18.6c1.3.9 3-.1 3-1.7V7.1a2.7 2.7 0 0 0-2.5-1.9ZM14.5 5.2A3.4 3.4 0 0 1 20 7.7a3.6 3.6 0 0 1-.4 5.3 3.5 3.5 0 0 1-4.6 5.6c-1.3.9-3-.1-3-1.7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+      "skills": `<span class="old-text-chip">字母 S</span>`,
+      "settings": `<svg viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 4.2v2.3M12 17.5v2.3M4.2 12h2.3M17.5 12h2.3M6.5 6.5l1.6 1.6M15.9 15.9l1.6 1.6M17.5 6.5l-1.6 1.6M8.1 15.9l-1.6 1.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`,
+      "file-panel": `<svg viewBox="0 0 24 24" width="16" height="16"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M14.5 4.5v15" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>`,
+      "new-file": `<span class="old-text-chip">纯文字</span>`,
+      "refresh": `<span class="old-text-chip">纯文字</span>`,
+      "delete": `<span class="old-text-chip">纯文字</span>`,
+      "save": `<span class="old-text-chip">纯文字</span>`,
+      "copy": `<span class="old-text-chip">纯文字</span>`,
+      "send": `<svg viewBox="0 0 24 24" width="15" height="15"><path d="M12 19V6M6.5 11.5 12 6l5.5 5.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+      "stop": `<span class="old-text-chip">■ 字符</span>`,
+      "more": `<span class="old-text-chip">⋯ 字符</span>`,
+      "chevron": `<span class="old-text-chip">› / ⌄</span>`,
+      "focus": `<span class="old-text-chip">缺失</span>`,
+      "archive": `<svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 7.5h16V20H4ZM3 4h18v3.5H3ZM9 12h6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/></svg>`,
+      "close": `<span class="old-text-chip">× 字符</span>`
+    };
+
+    // Scheme A: 精密工业线性 (Zed / Linear)
+    // Crisp geometry, square/butt caps, miter joins, minimal fills, tight precision
+    const SCHEME_A = {
+      attrs: `fill="none" stroke="currentColor" stroke-linecap="square" stroke-linejoin="miter"`,
+      paths: {
+        "upload": `<path d="M14.4 7.4 8.3 13.5a1.85 1.85 0 0 0 2.62 2.62l7.25-7.25a3.15 3.15 0 0 0-4.46-4.46L5.65 12.47a4.45 4.45 0 0 0 6.29 6.29l6.76-6.76" stroke-linecap="round"/>`,
+        "workspace": `<path d="M3.5 10.5V5.5h5.8l1.9 2h9.3v3"/><path d="M2.5 10.5h19l-1.6 8.5H4.1l-1.6-8.5Z"/>`,
+        "folder-closed": `<path d="M3.5 5.5h5.8l1.9 2h9.3v11.5h-17V5.5Z"/><path d="M3.5 10h17" opacity="0.4"/>`,
+        "folder-open": `<path d="M3.5 11V5.5h5.6l1.9 2h8.5V11"/><path d="M2.5 11h19l-1.8 8H4.3l-1.8-8Z" fill="currentColor" fill-opacity="0.08"/>`,
+        "new-chat": `<path d="M12.5 4.5H4.5v15h15v-8"/><path d="M19.2 3.8 10.8 12.2l-.6 2.6 2.6-.6 8.4-8.4-2-2Z"/>`,
+        "search": `<circle cx="10.5" cy="10.5" r="6.2"/><path d="m15.2 15.2 4.8 4.8"/>`,
+        "memory": `<path d="M6.5 4.5h11v3H20v12H4v-12h2.5v-3Z"/><path d="M6.5 7.5h11"/><path d="M8 11.8h8M8 15.3h5.2"/>`,
+        "skills": `<rect x="4" y="4" width="6.5" height="6.5"/><rect x="4" y="13.5" width="6.5" height="6.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5"/><path d="m16.75 3.1 4.15 4.15-4.15 4.15-4.15-4.15Z"/>`,
+        "settings": `<path d="M4 6.5h16M4 12h16M4 17.5h16"/><rect x="7.5" y="4.5" width="3.5" height="4" fill="var(--bg-card)"/><rect x="13.5" y="10" width="3.5" height="4" fill="var(--bg-card)"/><rect x="8.5" y="15.5" width="3.5" height="4" fill="var(--bg-card)"/>`,
+        "file-panel": `<rect x="3.5" y="4.5" width="17" height="15"/><path d="M14.5 4.5v15"/><path d="M16.8 8.5h1.6M16.8 11.8h1.6M16.8 15.1h1.6" stroke-linecap="butt"/>`,
+        "new-file": `<path d="M5.5 3.5h8.2l4.8 4.8v12.2h-13V3.5Z"/><path d="M13.5 3.5v5h5"/><path d="M12 11.5v5.5M9.25 14.25h5.5"/>`,
+        "refresh": `<path d="M19.2 12a7.2 7.2 0 1 1-1.9-4.9" stroke-linecap="butt"/><path d="M18.8 3.8v4h-4"/>`,
+        "delete": `<path d="M4.5 6.5h15"/><path d="M9.2 6.5v-2h5.6v2"/><path d="M6.2 6.5l1 13h9.6l1-13"/><path d="M10.2 10.5v5.5M13.8 10.5v5.5"/>`,
+        "save": `<path d="M4.5 4.5h11.8l3.2 3.2v11.8h-15V4.5Z"/><path d="M8 4.5v5h7v-5"/><path d="M8 19.5v-5.5h8v5.5"/>`,
+        "copy": `<rect x="8.5" y="8.5" width="11" height="11"/><path d="M15.5 8.5v-4h-11v11h4"/>`,
+        "send": `<path d="M12 19V5.5"/><path d="M6.5 10.8 12 5.3l5.5 5.5"/>`,
+        "stop": `<rect x="6" y="6" width="12" height="12" rx="1.2" fill="currentColor" stroke="none"/>`,
+        "more": `<rect x="4.6" y="10.6" width="2.8" height="2.8" fill="currentColor" stroke="none"/><rect x="10.6" y="10.6" width="2.8" height="2.8" fill="currentColor" stroke="none"/><rect x="16.6" y="10.6" width="2.8" height="2.8" fill="currentColor" stroke="none"/>`,
+        "chevron": `<path d="m9.5 6.5 5.5 5.5-5.5 5.5"/>`,
+        "focus": `<path d="M14.5 4.5h5v5M19.2 4.8l-5.2 5.2"/><path d="M9.5 19.5h-5v-5M4.8 19.2l5.2-5.2"/>`,
+        "archive": `<rect x="3.5" y="4.5" width="17" height="3.8"/><path d="M5 8.3v11.2h14V8.3"/><path d="M9.5 12.2h5"/>`,
+        "close": `<path d="M6.5 6.5 17.5 17.5M17.5 6.5 6.5 17.5"/>`
+      }
+    };
+
+    // Scheme B: 现代原生质感 (macOS / SF Symbols)
+    // Balanced optical curves, round caps/joins, refined 10% tonal surface fills
+    const SCHEME_B = {
+      attrs: `fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"`,
+      paths: {
+        "upload": `<path d="M14.1 7.6 8.4 13.3a2 2 0 1 0 2.83 2.83l6.85-6.85a3.35 3.35 0 0 0-4.74-4.74l-7.5 7.5a4.7 4.7 0 0 0 6.65 6.65l6.1-6.1"/>`,
+        "workspace": `<path d="M3.5 10.8V7.2A2.2 2.2 0 0 1 5.7 5h3.5a2 2 0 0 1 1.4.58l1.1 1.12a1.5 1.5 0 0 0 1.06.44H18.3A2.2 2.2 0 0 1 20.5 9.3v1.5"/><path d="M2.8 11.4a1.2 1.2 0 0 1 1.18-1h16.04a1.2 1.2 0 0 1 1.18 1.42l-1.15 6.3A2.2 2.2 0 0 1 17.89 19.9H6.11a2.2 2.2 0 0 1-2.16-1.78L2.8 11.4Z" fill="currentColor" fill-opacity="0.09"/>`,
+        "folder-closed": `<path d="M3.5 7.2A2.2 2.2 0 0 1 5.7 5h3.3a2 2 0 0 1 1.42.59l1.16 1.16a1.5 1.5 0 0 0 1.06.45H18.3A2.2 2.2 0 0 1 20.5 9.4v7.4A2.2 2.2 0 0 1 18.3 19H5.7A2.2 2.2 0 0 1 3.5 16.8V7.2Z" fill="currentColor" fill-opacity="0.08"/>`,
+        "folder-open": `<path d="M3.5 11.2V7.2A2.2 2.2 0 0 1 5.7 5h3.2a2 2 0 0 1 1.4.58l1.1 1.12a1.5 1.5 0 0 0 1.06.44H18a2 2 0 0 1 2 2v2"/><path d="M2.8 11.5a1.2 1.2 0 0 1 1.18-1h16.04a1.2 1.2 0 0 1 1.18 1.44l-1.12 5.9A2.2 2.2 0 0 1 17.92 19.6H6.08a2.2 2.2 0 0 1-2.16-1.76l-1.12-6.34Z" fill="currentColor" fill-opacity="0.12"/>`,
+        "new-chat": `<path d="M12.2 4.5H6.5A2.2 2.2 0 0 0 4.3 6.7v10.8a2.2 2.2 0 0 0 2.2 2.2h10.8a2.2 2.2 0 0 0 2.2-2.2v-5.7"/><path d="M18.3 4.2a1.75 1.75 0 0 1 2.48 2.48l-8.1 8.1-3.18.82.82-3.18 7.98-8.22Z" fill="currentColor" fill-opacity="0.09"/>`,
+        "search": `<circle cx="10.6" cy="10.6" r="6.1" fill="currentColor" fill-opacity="0.06"/><path d="m15.2 15.2 4.5 4.5"/>`,
+        "memory": `<rect x="5.5" y="4.2" width="13" height="15.6" rx="2.4" fill="currentColor" fill-opacity="0.08"/><path d="M8.8 4.2V7a1 1 0 0 0 1 1h4.4a1 1 0 0 0 1-1V4.2"/><path d="M8.8 12.2h6.4M8.8 15.6h4.2"/>`,
+        "skills": `<rect x="4" y="4" width="6.8" height="6.8" rx="1.8" fill="currentColor" fill-opacity="0.08"/><rect x="4" y="13.2" width="6.8" height="6.8" rx="1.8"/><rect x="13.2" y="13.2" width="6.8" height="6.8" rx="1.8" fill="currentColor" fill-opacity="0.08"/><circle cx="16.6" cy="7.4" r="3.4"/>`,
+        "settings": `<circle cx="12" cy="12" r="2.8" fill="currentColor" fill-opacity="0.1"/><path d="M19.4 13.8a1.4 1.4 0 0 0 .28 1.54l.05.05a1.7 1.7 0 0 1-2.4 2.4l-.05-.05a1.4 1.4 0 0 0-1.54-.28 1.4 1.4 0 0 0-.85 1.28v.14a1.7 1.7 0 0 1-3.4 0v-.08a1.4 1.4 0 0 0-.92-1.28 1.4 1.4 0 0 0-1.54.28l-.05.05a1.7 1.7 0 0 1-2.4-2.4l.05-.05a1.4 1.4 0 0 0 .28-1.54 1.4 1.4 0 0 0-1.28-.85h-.14a1.7 1.7 0 0 1 0-3.4h.08a1.4 1.4 0 0 0 1.28-.92 1.4 1.4 0 0 0-.28-1.54l-.05-.05a1.7 1.7 0 0 1 2.4-2.4l.05.05a1.4 1.4 0 0 0 1.54.28h.07a1.4 1.4 0 0 0 .85-1.28v-.14a1.7 1.7 0 0 1 3.4 0v.08a1.4 1.4 0 0 0 .85 1.28 1.4 1.4 0 0 0 1.54-.28l.05-.05a1.7 1.7 0 0 1 2.4 2.4l-.05.05a1.4 1.4 0 0 0-.28 1.54v.07a1.4 1.4 0 0 0 1.28.85h.14a1.7 1.7 0 0 1 0 3.4h-.08a1.4 1.4 0 0 0-1.28.85Z"/>`,
+        "file-panel": `<rect x="3.5" y="4.5" width="17" height="15" rx="2.6"/><path d="M14.2 4.5h3.7A2.6 2.6 0 0 1 20.5 7.1v9.8a2.6 2.6 0 0 1-2.6 2.6h-3.7V4.5Z" fill="currentColor" fill-opacity="0.1"/>`,
+        "new-file": `<path d="M6.8 3.5h6.7L18.5 8.5v10a2 2 0 0 1-2 2H6.8a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2Z" fill="currentColor" fill-opacity="0.07"/><path d="M13.5 3.5v3.8a1.2 1.2 0 0 0 1.2 1.2h3.8"/><path d="M11.6 11.8v5M9.1 14.3h5"/>`,
+        "refresh": `<path d="M19.3 11.8a7.3 7.3 0 1 1-2.15-5.15"/><path d="M18.8 4v3.6h-3.6"/>`,
+        "delete": `<path d="M4.8 6.8h14.4"/><path d="M9.5 6.8V5.2a1.2 1.2 0 0 1 1.2-1.2h2.6a1.2 1.2 0 0 1 1.2 1.2v1.6"/><path d="M6.6 6.8l.9 11.4a1.8 1.8 0 0 0 1.8 1.6h5.4a1.8 1.8 0 0 0 1.8-1.6l.9-11.4" fill="currentColor" fill-opacity="0.07"/><path d="M10.2 10.8v5M13.8 10.8v5"/>`,
+        "save": `<path d="M6.2 4.2h9.2l4.4 4.4v9.2a2 2 0 0 1-2 2H6.2a2 2 0 0 1-2-2V6.2a2 2 0 0 1 2-2Z" fill="currentColor" fill-opacity="0.07"/><path d="M8.2 4.2v4.3a.8.8 0 0 0 .8.8h5.2a.8.8 0 0 0 .8-.8V4.2"/><rect x="8.2" y="13.5" width="7.6" height="6.3" rx="0.8"/>`,
+        "copy": `<rect x="8.8" y="8.8" width="10.7" height="10.7" rx="2.2" fill="currentColor" fill-opacity="0.08"/><path d="M15.2 8.8V6.7a2.2 2.2 0 0 0-2.2-2.2H6.7a2.2 2.2 0 0 0-2.2 2.2V13a2.2 2.2 0 0 0 2.2 2.2h2.1"/>`,
+        "send": `<path d="M12 18.8V5.6"/><path d="M6.6 11 12 5.6 17.4 11"/>`,
+        "stop": `<rect x="6" y="6" width="12" height="12" rx="3.2" fill="currentColor" stroke="none"/>`,
+        "more": `<circle cx="5.8" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="18.2" cy="12" r="1.5" fill="currentColor" stroke="none"/>`,
+        "chevron": `<path d="m9.4 6.6 5.4 5.4-5.4 5.4"/>`,
+        "focus": `<path d="M14.8 4.8h4.4v4.4M19.2 4.8l-5.1 5.1"/><path d="M9.2 19.2H4.8v-4.4M4.8 19.2l5.1-5.1"/>`,
+        "archive": `<rect x="3.5" y="4.5" width="17" height="4" rx="1.2" fill="currentColor" fill-opacity="0.1"/><path d="M5 8.5v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-9"/><path d="M9.8 12.5h4.4"/>`,
+        "close": `<path d="M6.8 6.8 17.2 17.2M17.2 6.8 6.8 17.2"/>`
+      }
+    };
+
+    // Scheme C: Chagent 原创几何风格（品牌 45° 折角 + 建筑结构感）
+    // Signature 45° chamfered corners, architectural cuts, subtle structural fills
+    const SCHEME_C = {
+      attrs: `fill="none" stroke="currentColor" stroke-linecap="square" stroke-linejoin="bevel"`,
+      paths: {
+        "upload": `<path d="M14.6 7.4 8.3 13.7a1.9 1.9 0 0 0 2.68 2.68l7.15-7.15a3.2 3.2 0 0 0-4.53-4.53L5.6 12.7a4.5 4.5 0 0 0 6.36 6.36l6.74-6.74" stroke-linecap="round" stroke-linejoin="round"/>`,
+        "workspace": `<path d="M3.5 11V6.8L5.3 5h4.1l1.8 2h7.5L20.5 8.8V11"/><path d="M2.5 11h19l-1.4 6.5-1.5 1.5H5.4l-1.5-1.5L2.5 11Z" fill="currentColor" fill-opacity="0.09"/>`,
+        "folder-closed": `<path d="M3.5 6.8 5.3 5h4.1l1.8 2h7.5l1.8 1.8v8.4l-1.8 1.8H5.3l-1.8-1.8V6.8Z" fill="currentColor" fill-opacity="0.07"/><path d="M3.5 10.2h17" opacity="0.35"/>`,
+        "folder-open": `<path d="M3.5 11V6.8L5.3 5h3.9l1.8 2h7.2l1.8 1.8V11"/><path d="M2.6 11h18.8l-1.4 6.5-1.5 1.5H5.5L4 17.5 2.6 11Z" fill="currentColor" fill-opacity="0.12"/>`,
+        "new-chat": `<path d="M12.2 4.5H5.8L4 6.3v11.4l1.8 1.8h11.9l1.8-1.8v-6.2"/><path d="M18.6 3.9 20.6 5.9l-8.2 8.2-2.7.7.7-2.7 8.2-8.2Z" fill="currentColor" fill-opacity="0.12"/>`,
+        "search": `<path d="M7.6 4.5h5.8l3.1 3.1v5.8l-3.1 3.1H7.6l-3.1-3.1V7.6l3.1-3.1Z" fill="currentColor" fill-opacity="0.06"/><path d="m15.3 15.3 4.7 4.7"/>`,
+        "memory": `<path d="M7 4h10l2.5 2.5V18l-2 2H6.5l-2-2V6.5L7 4Z" fill="currentColor" fill-opacity="0.07"/><path d="M8.5 4v3.2h7V4"/><path d="M8 11.8h8M8 15.2h5"/><path d="M15.5 15.2h.6"/>`,
+        "skills": `<path d="M5.5 4h5v6.5H4V5.5L5.5 4Z" fill="currentColor" fill-opacity="0.1"/><path d="M4 13.5h6.5V20h-5L4 18.5v-5Z"/><path d="M13.5 13.5H20v5L18.5 20h-5v-6.5Z" fill="currentColor" fill-opacity="0.1"/><path d="M15.2 4h3.3L20 5.5v3.3l-1.5 1.5h-3.3l-1.5-1.5V5.5L15.2 4Z"/>`,
+        "settings": `<path d="M9.4 4h5.2l1.6 2.8 3.2.8v2.8l2 1.6-2 1.6v2.8l-3.2.8-1.6 2.8H9.4l-1.6-2.8-3.2-.8v-2.8l-2-1.6 2-1.6V7.6l3.2-.8L9.4 4Z" fill="currentColor" fill-opacity="0.06"/><path d="M10.4 9.2h3.2l1.6 1.6v2.4l-1.6 1.6h-3.2l-1.6-1.6v-2.4l1.6-1.6Z"/>`,
+        "file-panel": `<path d="M5.3 4.5h13.4l1.8 1.8v11.4l-1.8 1.8H5.3l-1.8-1.8V6.3l1.8-1.8Z"/><path d="M14.2 4.5h4.5l1.8 1.8v11.4l-1.8 1.8h-4.5V4.5Z" fill="currentColor" fill-opacity="0.1"/>`,
+        "new-file": `<path d="M6.8 3.5h6.9l4.8 4.8v10.4l-1.8 1.8H6.8L5 18.7V5.3l1.8-1.8Z" fill="currentColor" fill-opacity="0.07"/><path d="M13.7 3.5v4.8h4.8"/><path d="M11.8 11.6v5.2M9.2 14.2h5.2"/>`,
+        "refresh": `<path d="M19.3 12a7.3 7.3 0 1 1-2.1-5.15" stroke-linecap="butt"/><path d="M19 3.6v4.1h-4.1"/>`,
+        "delete": `<path d="M4.5 6.8h15"/><path d="M9.4 6.8l1-2.3h3.2l1 2.3"/><path d="M6.4 6.8l.9 11.2 1.5 1.5h6.4l1.5-1.5.9-11.2" fill="currentColor" fill-opacity="0.07"/><path d="M10.2 10.6v5.4M13.8 10.6v5.4"/>`,
+        "save": `<path d="M5.8 4.2h10l4 4v10l-1.6 1.6H5.8l-1.6-1.6V5.8l1.6-1.6Z" fill="currentColor" fill-opacity="0.08"/><path d="M8.2 4.2v4.8h6.8V4.2"/><path d="M8 19.8v-5.6l1-1h6l1 1v5.6"/>`,
+        "copy": `<path d="M10 8.5h8.2l1.5 1.5v8.2l-1.5 1.5H10l-1.5-1.5V10L10 8.5Z" fill="currentColor" fill-opacity="0.09"/><path d="M15.5 8.5V5.8l-1.5-1.5H5.8L4.3 5.8V14l1.5 1.5h2.7"/>`,
+        "send": `<path d="M12 19V5.4"/><path d="M6.4 11 12 5.4 17.6 11"/><path d="M9.5 19h5" opacity="0.45"/>`,
+        "stop": `<path d="M8 5.8h8l2.2 2.2v8L16 18.2H8L5.8 16V8L8 5.8Z" fill="currentColor" stroke="none"/>`,
+        "more": `<path d="M5.8 10.4 7.4 12l-1.6 1.6L4.2 12l1.6-1.6ZM12 10.4 13.6 12 12 13.6 10.4 12 12 10.4ZM18.2 10.4 19.8 12l-1.6 1.6L16.6 12l1.6-1.6Z" fill="currentColor" stroke="none"/>`,
+        "chevron": `<path d="m9.4 6.4 5.6 5.6-5.6 5.6"/>`,
+        "focus": `<path d="M14.4 4.4h5.2v5.2M19.4 4.6l-5.2 5.2"/><path d="M9.6 19.6H4.4v-5.2M4.6 19.4l5.2-5.2"/>`,
+        "archive": `<path d="M4.8 4.5h14.4l1.3 1.3v2.7h-17V5.8l1.3-1.3Z" fill="currentColor" fill-opacity="0.1"/><path d="M5 8.5v9.4l1.6 1.6h10.8l1.6-1.6V8.5"/><path d="M9.5 12.4h5"/>`,
+        "close": `<path d="M6.4 6.4 17.6 17.6M17.6 6.4 6.4 17.6"/>`
+      }
+    };
+
+    const SCHEMES = { A: SCHEME_A, B: SCHEME_B, C: SCHEME_C };
+
+    // 10 Restrained IDE File Type Icons (distinct geometric silhouettes)
+    const FILE_TYPES = [
+      {
+        id: "py", name: "Python", ext: ".py", color: "var(--ft-py)",
+        path: `<path d="M11.8 4.2H8.6a2 2 0 0 0-2 2v2.4h6.8V6.2a2 2 0 0 0-1.6-2Z" fill="currentColor" fill-opacity="0.12"/><path d="M12.2 19.8h3.2a2 2 0 0 0 2-2v-2.4h-6.8v2.4a2 2 0 0 0 1.6 2Z"/><path d="M6.6 8.6H5a2 2 0 0 0-2 2v2.8a2 2 0 0 0 2 2h5.6v-2.8a2 2 0 0 1 2-2H19a2 2 0 0 0 2-2v-1a2 2 0 0 0-2-2h-5.6"/><circle cx="9.2" cy="6.4" r="0.85" fill="currentColor" stroke="none"/><circle cx="14.8" cy="17.6" r="0.85" fill="currentColor" stroke="none"/>`
+      },
+      {
+        id: "js", name: "JavaScript", ext: ".js", color: "var(--ft-js)",
+        path: `<path d="M5.5 4.5h13v15h-13v-15Z" fill="currentColor" fill-opacity="0.09"/><path d="M9.5 9.2 7.2 12l2.3 2.8"/><path d="m14.5 9.2 2.3 2.8-2.3 2.8"/><circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none"/>`
+      },
+      {
+        id: "ts", name: "TypeScript", ext: ".ts", color: "var(--ft-ts)",
+        path: `<path d="M5.5 4h13L20 5.5v13L18.5 20h-13L4 18.5v-13L5.5 4Z" fill="currentColor" fill-opacity="0.10"/><path d="M8 9h8M12 9v6.5"/><path d="M8 15.5h3.2M15.8 12.2l1.8 1.6-1.8 1.6"/>`
+      },
+      {
+        id: "md", name: "Markdown", ext: ".md", color: "var(--ft-md)",
+        path: `<rect x="3.5" y="5" width="17" height="14" rx="2" fill="currentColor" fill-opacity="0.08"/><path d="M7 9.2h4.2M7 12.5h10M7 15.6h6.5"/><path d="m15.2 8.4 1.8 1.8 1.8-1.8"/>`
+      },
+      {
+        id: "json", name: "JSON", ext: ".json", color: "var(--ft-json)",
+        path: `<path d="M8.8 5c-1.5 0-2.3.8-2.3 2.2v2.4c0 1.2-.6 2-1.8 2.4 1.2.4 1.8 1.2 1.8 2.4v2.4c0 1.4.8 2.2 2.3 2.2"/><path d="M15.2 5c1.5 0 2.3.8 2.3 2.2v2.4c0 1.2.6 2 1.8 2.4-1.2.4-1.8 1.2-1.8 2.4v2.4c0 1.4-.8 2.2-2.3 2.2"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>`
+      },
+      {
+        id: "html", name: "HTML", ext: ".html", color: "var(--ft-html)",
+        path: `<path d="M8.2 7.2 3.6 12l4.6 4.8"/><path d="m15.8 7.2 4.6 4.8-4.6 4.8"/><path d="m13.4 5.5-2.8 13"/>`
+      },
+      {
+        id: "css", name: "CSS", ext: ".css", color: "var(--ft-css)",
+        path: `<path d="M4.5 6.5h15l-1.5 11.2L12 19.6l-6-1.9L4.5 6.5Z" fill="currentColor" fill-opacity="0.09"/><path d="M8.4 10.2h7.2l-.4 3.4-3.2 1-3.2-1-.2-1.2"/>`
+      },
+      {
+        id: "sql", name: "SQL", ext: ".sql", color: "var(--ft-sql)",
+        path: `<ellipse cx="12" cy="6.2" rx="7" ry="2.6" fill="currentColor" fill-opacity="0.12"/><path d="M5 6.2v5.8c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6V6.2"/><path d="M5 12v5.8c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6V12"/>`
+      },
+      {
+        id: "img", name: "图片", ext: ".png / .jpg", color: "var(--ft-img)",
+        path: `<rect x="3.8" y="4.8" width="16.4" height="14.4" rx="2" fill="currentColor" fill-opacity="0.08"/><circle cx="8.8" cy="9.4" r="1.4" fill="currentColor" stroke="none"/><path d="m4.2 16.5 4.4-4.2 3.1 3 2.9-2.8 5.2 4.8"/>`
+      },
+      {
+        id: "doc", name: "普通文档", ext: ".txt / .pdf", color: "var(--ft-doc)",
+        path: `<path d="M5.8 3.5h8.2l4.5 4.5v12.5H5.8V3.5Z" fill="currentColor" fill-opacity="0.07"/><path d="M14 3.5v4.5h4.5"/><path d="M8.6 11.8h6.8M8.6 15.2h4.6"/>`
+      }
+    ];
+
+    // Optical stroke width helper based on rendered CSS size
+    let strokeMode = "optical";
+    function getStrokeWidth(size, iconId = "") {
+      if (strokeMode === "uniform") return 1.65;
+      if (iconId === "send") return size >= 18 ? 2.0 : 1.85;
+      if (iconId === "upload") return size >= 20 ? 1.8 : 1.65;
+      if (size <= 14) return 1.65;
+      if (size <= 16) return 1.55;
+      if (size <= 18) return 1.6;
+      if (size <= 20) return 1.68;
+      return 1.75;
+    }
+
+    function renderIcon(schemeKey, iconId, size = 20, extraClass = "") {
+      if (schemeKey === "OLD") {
+        return OLD_ICONS[iconId] || `<span class="old-text-chip">-</span>`;
+      }
+      const scheme = SCHEMES[schemeKey];
+      const sw = getStrokeWidth(size, iconId);
+      return `<svg class="${extraClass}" viewBox="0 0 24 24" width="${size}" height="${size}" ${scheme.attrs} stroke-width="${sw}" aria-hidden="true">${scheme.paths[iconId]}</svg>`;
+    }
+
+    function renderFileType(ft, schemeKey, size = 16) {
+      const cap = schemeKey === "B" ? "round" : "square";
+      const join = schemeKey === "B" ? "round" : schemeKey === "C" ? "bevel" : "miter";
+      const sw = size <= 16 ? 1.5 : 1.55;
+      return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="${ft.color}" stroke-width="${sw}" stroke-linecap="${cap}" stroke-linejoin="${join}" aria-hidden="true">${ft.path}</svg>`;
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Render 22-Icon Matrix
+    // -------------------------------------------------------------------------
+    function renderMatrix() {
+      const tbody = document.getElementById("matrix-body");
+      const sizes = [16, 18, 20, 22];
+      tbody.innerHTML = CORE_ICONS.map(icon => {
+        const makeStrip = (scheme) => `
+          <div class="size-strip">
+            ${sizes.map(sz => `
+              <div class="size-cell">
+                <div class="size-box" style="width:${sz + 6}px;height:${sz + 6}px">
+                  ${renderIcon(scheme, icon.id, sz)}
+                </div>
+                <span>${sz}</span>
+              </div>
+            `).join("")}
+          </div>
+        `;
+        return `
+          <tr>
+            <td>
+              <div class="icon-meta">
+                <strong>${icon.name}</strong>
+                <code>${icon.id}</code>
+                <span class="note">${icon.note}</span>
+              </div>
+            </td>
+            <td><div class="old-badge">${OLD_ICONS[icon.id]}</div></td>
+            <td class="col-a">${makeStrip("A")}</td>
+            <td class="col-b">${makeStrip("B")}</td>
+            <td class="col-c">${makeStrip("C")}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Render Interactive States
+    // -------------------------------------------------------------------------
+    function renderStates() {
+      const grid = document.getElementById("states-grid");
+      const sampleIcons = [
+        { id: "workspace", label: "工作区", size: 21 },
+        { id: "memory", label: "长期记忆", size: 20 },
+        { id: "file-panel", label: "文件面板", size: 20 },
+        { id: "settings", label: "设置", size: 20 },
+        { id: "focus", label: "专注模式", size: 19 }
+      ];
+      const meta = [
+        { key: "A", title: "方案 A · 精密工业线性" },
+        { key: "B", title: "方案 B · 现代原生质感" },
+        { key: "C", title: "方案 C · Chagent 折角" }
+      ];
+      grid.innerHTML = meta.map(m => `
+        <div class="state-card">
+          <h3><span>${m.title}</span><span style="font-size:11px;color:var(--ink-3);font-weight:400">19–21px</span></h3>
+          <div class="state-rows">
+            <div class="state-row">
+              <span>图标</span>
+              <span class="state-col-head">默认</span>
+              <span class="state-col-head">悬停</span>
+              <span class="state-col-head">选中</span>
+              <span class="state-col-head">禁用</span>
+            </div>
+            ${sampleIcons.map(ic => `
+              <div class="state-row">
+                <span>${ic.label}</span>
+                <button class="demo-btn st-default" title="默认">${renderIcon(m.key, ic.id, ic.size)}</button>
+                <button class="demo-btn st-hover" title="悬停">${renderIcon(m.key, ic.id, ic.size)}</button>
+                <button class="demo-btn st-selected" title="选中">${renderIcon(m.key, ic.id, ic.size)}</button>
+                <button class="demo-btn st-disabled" disabled title="禁用">${renderIcon(m.key, ic.id, ic.size)}</button>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `).join("");
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Render File Upload Spotlight
+    // -------------------------------------------------------------------------
+    function renderUploadSpotlight() {
+      const grid = document.getElementById("upload-grid");
+      const cards = [
+        { key: "OLD", title: "旧版（加号）", desc: "通用加号，与新建操作易混淆，缺乏附件语义" },
+        { key: "A", title: "方案 A · 工业回形针", desc: "45° 精确平行茎干，内外间距 2.6px，小尺寸锐利" },
+        { key: "B", title: "方案 B · 原生回形针", desc: "柔和圆弧过渡，略宽内圈留白，桌面触感亲和" },
+        { key: "C", title: "方案 C · 折角系回形针", desc: "紧凑斜向弧度与品牌几何节奏统一，视觉重量均衡" }
+      ];
+      grid.innerHTML = cards.map(c => {
+        const icon22 = c.key === "OLD"
+          ? `<svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 5.5v13M5.5 12h13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`
+          : renderIcon(c.key, "upload", 22);
+        const icon36 = c.key === "OLD"
+          ? `<svg viewBox="0 0 24 24" width="36" height="36"><path d="M12 5.5v13M5.5 12h13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`
+          : renderIcon(c.key, "upload", 36);
+        return `
+          <div class="upload-card">
+            <div class="upload-card-head">
+              <strong>${c.title}</strong>
+              <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--ink-3)">22px</span>
+            </div>
+            <div class="upload-loupe">
+              <div class="loupe-24" title="结构检视">${icon36}</div>
+              <div class="loupe-real">
+                ${icon22}
+                <span>1:1 实寸</span>
+              </div>
+            </div>
+            <div class="upload-states-bar">
+              <div class="upload-state-item">
+                <button class="upload-pill-btn">${icon22}</button>
+                <span>默认</span>
+              </div>
+              <div class="upload-state-item">
+                <button class="upload-pill-btn is-hover">${icon22}</button>
+                <span>悬停</span>
+              </div>
+              <div class="upload-state-item">
+                <button class="upload-pill-btn is-attached">${icon22}<span>2</span></button>
+                <span>已添加</span>
+              </div>
+            </div>
+            <p style="margin:0;font-size:11.5px;color:var(--ink-3)">${c.desc}</p>
+          </div>
+        `;
+      }).join("");
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Render Folder States & 10 File Types
+    // -------------------------------------------------------------------------
+    let activeIdeScheme = "A";
+    function renderIdeShowcase() {
+      const flist = document.getElementById("folder-states-list");
+      const folderRows = [
+        { label: "src / web", icon: "folder-closed", cls: "", tag: "默认关闭", rot: 0 },
+        { label: "src / agent", icon: "folder-open", cls: "", tag: "展开状态", rot: 90 },
+        { label: "src / storage", icon: "folder-open", cls: "is-selected", tag: "选中状态", rot: 90, color: "var(--vermilion)" },
+        { label: "docs / design", icon: "folder-closed", cls: "is-hover", tag: "悬停状态", rot: 0 }
+      ];
+      flist.innerHTML = folderRows.map(r => `
+        <div class="folder-demo-row ${r.cls}">
+          <span style="display:inline-flex;transform:rotate(${r.rot}deg);color:var(--ink-4)">${renderIcon(activeIdeScheme, "chevron", 13)}</span>
+          <span style="color:${r.color || "var(--ink-2)"}">${renderIcon(activeIdeScheme, r.icon, 18)}</span>
+          <span>${r.label}</span>
+          <span class="tag-right">${r.tag}</span>
+        </div>
+      `).join("");
+
+      const ftGrid = document.getElementById("filetype-grid");
+      ftGrid.innerHTML = FILE_TYPES.map(ft => `
+        <div class="ft-card">
+          <div class="ft-sizes">
+            ${renderFileType(ft, activeIdeScheme, 16)}
+            ${renderFileType(ft, activeIdeScheme, 17)}
+          </div>
+          <strong>${ft.name}</strong>
+          <code>${ft.ext}</code>
+        </div>
+      `).join("");
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Render Real Chagent UI Context Simulation
+    // -------------------------------------------------------------------------
+    // Actual compact old symbols used in real UI simulation (no wrapping badges)
+    const OLD_UI_ICONS = {
+      ...OLD_ICONS,
+      "folder-closed": `<span class="sim-old-sym">▸</span>`,
+      "folder-open": `<span class="sim-old-sym">▾</span>`,
+      "skills": `<span class="sim-old-sym">S</span>`,
+      "new-file": `<span class="sim-old-sym" style="font-size:11px">新建</span>`,
+      "refresh": `<span class="sim-old-sym" style="font-size:11px">刷新</span>`,
+      "delete": `<span class="sim-old-sym" style="font-size:11px">删除</span>`,
+      "save": `<span class="sim-old-sym" style="font-size:11px">保存</span>`,
+      "copy": `<span class="sim-old-sym" style="font-size:11px"></span>`,
+      "stop": `<span class="sim-old-sym">■</span>`,
+      "more": `<span class="sim-old-sym">⋯</span>`,
+      "chevron": `<span class="sim-old-sym">›</span>`,
+      "focus": `<span class="sim-old-sym" style="opacity:.35">—</span>`,
+      "close": `<span class="sim-old-sym">×</span>`
+    };
+
+    let activeCtxScheme = "C";
+    function renderContextSim() {
+      const host = document.getElementById("app-sim");
+      const s = activeCtxScheme;
+      const isOld = s === "OLD";
+      const ic = (id, sz) => isOld ? (OLD_UI_ICONS[id] || "") : renderIcon(s, id, sz);
+      const ftById = (id) => FILE_TYPES.find(f => f.id === id);
+      const ftIcon = (id, sz = 16) => isOld
+        ? `<span style="width:14px;display:inline-block;color:var(--ink-4);font-size:11px">•</span>`
+        : renderFileType(ftById(id), s, sz);
+
+      host.innerHTML = `
+        <!-- Left Primary Navigation Rail (21–22px icons, 40px hit target) -->
+        <nav class="sim-rail" aria-label="模拟主导航">
+          <div class="sim-rail-group">
+            <button class="sim-rail-btn active" title="新会话">${ic("new-chat", 21)}</button>
+            <button class="sim-rail-btn" title="工作区">${ic("workspace", 21)}</button>
+            <button class="sim-rail-btn" title="文件面板">${ic("file-panel", 21)}</button>
+            <button class="sim-rail-btn" title="长期记忆">${ic("memory", 21)}</button>
+          </div>
+          <div class="sim-rail-group">
+            <button class="sim-rail-btn" title="技能管理">${ic("skills", 21)}</button>
+            <button class="sim-rail-btn" title="归档会话">${ic("archive", 21)}</button>
+            <button class="sim-rail-btn" title="设置">${ic("settings", 21)}</button>
+            <div class="sim-avatar" title="账户">C</div>
+          </div>
+        </nav>
+
+        <!-- Session Sidebar -->
+        <aside class="sim-sidebar">
+          <div class="sim-side-head">
+            <div class="sim-brand">
+              <span>Chagent</span>
+              <span style="display:inline-flex;transform:rotate(90deg);color:var(--ink-3)">${ic("chevron", 13)}</span>
+            </div>
+            <button class="sim-ghost" title="搜索会话">${ic("search", 18)}</button>
+          </div>
+
+          <button class="sim-new-chat">
+            <span style="color:var(--ink-2)">${ic("new-chat", 17)}</span>
+            <span>新聊天</span>
+          </button>
+
+          <div class="sim-section-lbl">项目</div>
+          <div class="sim-ws-row">
+            <span style="color:var(--ink-3)">${ic("folder-open", 17)}</span>
+            <span>Chagent</span>
+          </div>
+          <div class="sim-session active">
+            <span>全局图标系统评审</span>
+            <button class="sim-more" title="更多操作">${ic("more", 16)}</button>
+          </div>
+          <div class="sim-session">
+            <span>文件树预览性能优化</span>
+            <button class="sim-more" title="更多操作">${ic("more", 16)}</button>
+          </div>
+          <div class="sim-session">
+            <span>长期记忆索引结构</span>
+            <button class="sim-more" title="更多操作">${ic("more", 16)}</button>
+          </div>
+
+          <div class="sim-side-foot">
+            <span>${ic("workspace", 16)}</span>
+            <span>~/Desktop/Chagent</span>
+          </div>
+        </aside>
+
+        <!-- Chat Workspace & Composer -->
+        <section class="sim-chat">
+          <header class="sim-tabbar">
+            <button class="sim-ghost" title="切换侧栏">${ic("file-panel", 18)}</button>
+            <div class="sim-tabbar-title">全局图标系统评审</div>
+            <button class="sim-ghost" title="专注模式">${ic("focus", 18)}</button>
+            <button class="sim-ghost" title="切换文件面板">${ic("file-panel", 18)}</button>
+          </header>
+
+          <div class="sim-messages">
+            <div class="sim-msg-user">请检查当前工作区的前端图标尺寸与文件树辨识度。</div>
+            <div class="sim-msg-ai">
+              已完成审计：主导航图标建议调整至 <strong>21–22px</strong>，输入框上传改为 <strong>斜向回形针</strong> 并支持附件计数反馈；文件树区分文件夹四态及 10 类常见文件结构。
+              <div class="sim-msg-actions">
+                <button class="sim-msg-act">${ic("copy", 16)}<span>复制</span></button>
+                <button class="sim-msg-act">${ic("refresh", 16)}<span>重新生成</span></button>
+                <button class="sim-msg-act">${ic("more", 16)}</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="sim-dock">
+            <div class="sim-attachments">
+              <span class="sim-att-chip">${ftIcon("md", 15)}<span>spec-f4.md</span><span style="color:var(--ink-4)">${ic("close", 13)}</span></span>
+              <span class="sim-att-chip">${ftIcon("img", 15)}<span>wireframe.png</span><span style="color:var(--ink-4)">${ic("close", 13)}</span></span>
+            </div>
+            <div class="sim-composer">
+              <div class="sim-composer-input">和 Chagent 一起工作…</div>
+              <div class="sim-composer-bar">
+                <button class="sim-comp-btn has-files" title="上传文件（已添加 2 个附件）">
+                  ${ic("upload", 21)}
+                  <span class="att-badge">2</span>
+                </button>
+                <button class="sim-comp-btn" title="长期记忆">${ic("memory", 19)}</button>
+                <button class="sim-comp-btn" title="运行时配置">${ic("settings", 19)}</button>
+                <span style="flex:1"></span>
+                <span style="font-size:11.5px;color:var(--ink-3);margin-right:4px">Claude / Local</span>
+                <button class="sim-stop" title="停止生成">${ic("stop", 16)}</button>
+                <button class="sim-send" title="发送">${ic("send", 19)}</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right IDE File Panel -->
+        <aside class="sim-files">
+          <div class="sim-files-head">
+            <span>工作区文件</span>
+            <button class="sim-ghost" style="width:28px;height:28px" title="关闭面板">${ic("close", 15)}</button>
+          </div>
+          <div class="sim-file-toolbar">
+            <button class="sim-tb-btn" title="刷新">${ic("refresh", 17)}</button>
+            <button class="sim-tb-btn" title="新建文件">${ic("new-file", 17)}</button>
+            <button class="sim-tb-btn" title="新建文件夹">${ic("folder-closed", 17)}</button>
+            <button class="sim-tb-btn" title="保存">${ic("save", 17)}</button>
+            <button class="sim-tb-btn" title="删除">${ic("delete", 17)}</button>
+          </div>
+          <div class="sim-tree">
+            <div class="sim-tree-item">
+              <span style="display:inline-flex;transform:rotate(90deg);color:var(--ink-4)">${ic("chevron", 12)}</span>
+              <span>${ic("folder-open", 17)}</span>
+              <span>src</span>
+            </div>
+            <div class="sim-tree-item indent-1 selected">
+              <span style="display:inline-flex;transform:rotate(90deg);color:var(--ink-3)">${ic("chevron", 12)}</span>
+              <span style="color:var(--vermilion)">${ic("folder-open", 17)}</span>
+              <span>chagent</span>
+            </div>
+            <div class="sim-tree-item indent-2">${ftIcon("py", 16)}<span>runner.py</span></div>
+            <div class="sim-tree-item indent-2">${ftIcon("ts", 16)}<span>icons.ts</span></div>
+            <div class="sim-tree-item indent-2">${ftIcon("js", 16)}<span>file-editor.js</span></div>
+            <div class="sim-tree-item indent-2">${ftIcon("css", 16)}<span>style.css</span></div>
+            <div class="sim-tree-item indent-2">${ftIcon("html", 16)}<span>index.html</span></div>
+            <div class="sim-tree-item indent-1">
+              <span style="display:inline-flex;color:var(--ink-4)">${ic("chevron", 12)}</span>
+              <span>${ic("folder-closed", 17)}</span>
+              <span>storage</span>
+            </div>
+            <div class="sim-tree-item indent-1">${ftIcon("sql", 16)}<span>schema.sql</span></div>
+            <div class="sim-tree-item">${ftIcon("json", 16)}<span>package.json</span></div>
+            <div class="sim-tree-item">${ftIcon("md", 16)}<span>ROADMAP.md</span></div>
+            <div class="sim-tree-item">${ftIcon("doc", 16)}<span>notes.txt</span></div>
+          </div>
+          <div class="sim-editor-tabs">
+            <div class="sim-etab active">
+              ${ftIcon("py", 14)}
+              <span>runner.py</span>
+              <button class="sim-etab-close" title="关闭标签">${ic("close", 13)}</button>
+            </div>
+            <div class="sim-etab">
+              ${ftIcon("css", 14)}
+              <span>style.css</span>
+              <button class="sim-etab-close" title="关闭标签">${ic("close", 13)}</button>
+            </div>
+          </div>
+          <div class="sim-editor-bar">
+            <span>src/chagent/runner.py</span>
+            <button style="display:inline-flex;align-items:center;gap:4px;color:var(--ink-2)">${ic("save", 15)}<span>保存</span></button>
+          </div>
+        </aside>
+      `;
+    }
+
+    // -------------------------------------------------------------------------
+    // Bind Interactive Controls
+    // -------------------------------------------------------------------------
+    document.querySelectorAll("[data-surface]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-surface]").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        document.body.classList.remove("surface-pure", "surface-dark");
+        if (btn.dataset.surface === "pure") document.body.classList.add("surface-pure");
+        if (btn.dataset.surface === "dark") document.body.classList.add("surface-dark");
+      });
+    });
+
+    document.getElementById("toggle-grid").addEventListener("click", e => {
+      e.currentTarget.classList.toggle("active");
+      document.body.classList.toggle("show-grid");
+    });
+
+    document.getElementById("toggle-hit").addEventListener("click", e => {
+      e.currentTarget.classList.toggle("active");
+      document.body.classList.toggle("show-hit");
+    });
+
+    document.querySelectorAll("#matrix-stroke-mode .seg-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#matrix-stroke-mode .seg-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        strokeMode = btn.dataset.stroke;
+        renderMatrix();
+        renderStates();
+        renderUploadSpotlight();
+        renderContextSim();
+      });
+    });
+
+    document.querySelectorAll("#ide-scheme-switch .seg-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#ide-scheme-switch .seg-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        activeIdeScheme = btn.dataset.ideScheme;
+        renderIdeShowcase();
+      });
+    });
+
+    document.querySelectorAll("#context-scheme-switch .seg-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#context-scheme-switch .seg-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        activeCtxScheme = btn.dataset.ctx;
+        renderContextSim();
+      });
+    });
+
+    // Initial Paint
+    renderMatrix();
+    renderStates();
+    renderUploadSpotlight();
+    renderIdeShowcase();
+    renderContextSim();
+  </script>
+</body>
+</html>

@@ -34,7 +34,13 @@ class FakeModelClient:
             yield DoneEvent(reason="stop", message=final)
             return
         last = last_request_message(request.messages)
-        if isinstance(last, UserMessage):
+        if isinstance(last, AssistantMessage) and last.stop_reason == "stop":
+            # A completion gate may ask for another turn after a stop. The
+            # single-tool probe has no further action and must not repeat it.
+            partial.content = [TextContent("演示工具已执行，无进一步验证。")]
+            partial.stop_reason = "stop"
+            yield DoneEvent(reason="stop", message=partial)
+        elif isinstance(last, UserMessage):
             text = last.content if isinstance(last.content, str) else "\n".join(
                 block.text for block in last.content if isinstance(block, TextContent)
             )

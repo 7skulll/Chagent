@@ -65,42 +65,44 @@ def should_run_critic(
     return changed_files >= MIN_FILES_THRESHOLD or changed_lines >= MIN_LINES_THRESHOLD
 
 
-def collect_diff_excerpt(workspace: Path, changed_files: Sequence[str], *, max_chars: int = MAX_DIFF_CHARS) -> str:
+def collect_diff_excerpt(workspace: Path, changed_files: Sequence[str], *,
+                         max_chars: int = MAX_DIFF_CHARS, expected_identity=None) -> str:
     """Collect a bounded git diff for changed files, falling back to file excerpts."""
-    files = [f for f in changed_files if f][:20]
-    if not files:
-        return ""
-    try:
-        completed = subprocess.run(
-            ["git", "diff", "--", *files],
-            cwd=workspace, capture_output=True, text=True, timeout=3.0, check=False,
-        )
-        if completed.returncode == 0 and completed.stdout.strip():
-            diff_text = completed.stdout.strip()
-            if len(diff_text) > max_chars:
-                diff_text = diff_text[:max_chars] + "\n[diff truncated]"
-            return diff_text
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-
-    chunks: list[str] = []
-    used = 0
-    for rel in files:
-        target = workspace / rel
+    from chagent.tools.workspace import WorkspaceFS
+    fs = WorkspaceFS(workspace, expected_identity=expected_identity)
+    files = []
+    for raw in changed_files[:20]:
         try:
-            if not target.is_file() or target.is_symlink():
-                continue
-            text = target.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            path = "/".join(fs.parts(raw))
+        except (ValueError, PermissionError):
             continue
-        room = max(0, max_chars - used - len(rel) - 32)
-        if room <= 0:
-            break
-        excerpt = text if len(text) <= room else text[:room] + "\n[truncated]"
-        block = f"=== {rel} ===\n{excerpt}"
-        chunks.append(block)
-        used += len(block) + 2
-    return "\n\n".join(chunks)
+        if path and path not in files:
+            files.append(path)
+    if not files or max_chars <= 0:
+        return ""
+    chunks = []
+    # Allocate space per path so a large tracked diff cannot hide new files.
+    from time import monotonic
+    deadline = monotonic() + 3
+    for rel in files:
+        text = ""
+        if monotonic() < deadline:
+            try:
+                completed = subprocess.run(
+                    ["git", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", rel],
+                    cwd=workspace, capture_output=True, text=True, errors="replace",
+                    timeout=max(.01, deadline - monotonic()), check=False)
+                if completed.returncode == 0:
+                    text = completed.stdout
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if not text:
+            try:
+                text = fs.read(rel).decode("utf-8", errors="replace")
+            except (OSError, ValueError):
+                text = "[deleted or unavailable]"
+        chunks.append((f"=== {rel} ===\n" + text)[:max_chars // len(files) - 1])
+    return "\n".join(chunks)[:max_chars]
 
 
 def parse_critic_response(text: str) -> CriticVerdict:
@@ -169,6 +171,7 @@ async def run_diff_critic(
     workspace: Path | None = None,
     run_id: UUID | None = None,
     timeout: float = 30.0,
+    recorder=None, iteration=0,
 ) -> CriticVerdict:
     if not diff_text.strip():
         return CriticVerdict(passed=True)
@@ -176,23 +179,47 @@ async def run_diff_critic(
         model, user_request=user_request, diff_text=diff_text,
         test_summary=test_summary, workspace=workspace, run_id=run_id,
     )
-    final = None
-    stream = client.stream(request)
+    if recorder is not None:
+        from chagent.context.builder import BuiltContext
+        from chagent.context.tokens import HeuristicTokenCounter
+        from chagent.domain.context import ContextSnapshot
+        counter = HeuristicTokenCounter()
+        tokens = counter.count(request.messages)
+        snapshot = ContextSnapshot("diff_critic", [], len(request.messages), tokens, counter.name,
+                                   model.context_window - request.max_tokens, request.max_tokens, 0, None)
+        # Reserve the slot immediately beyond the main loop's [0, max_turns) range.
+        from dataclasses import replace
+        call_id = await recorder.start_model_call(run_id, iteration, BuiltContext(
+            replace(request, workspace=None, run_id=None), snapshot))
+    final = stream = None
+    status = "failed"
     try:
         async with asyncio.timeout(timeout):
+            stream = client.stream(request)
             async for event in stream:
                 if isinstance(event, DoneEvent):
                     final = event.message
-                elif isinstance(event, ErrorEvent):
-                    return CriticVerdict(passed=True)
-    except BaseException:
+                    if event.reason == "stop":
+                        status = "completed"
+                    break
+                if isinstance(event, ErrorEvent):
+                    final = event.error
+                    break
+    except asyncio.CancelledError:
+        status = "cancelled"
+        raise
+    except Exception:
         return CriticVerdict(passed=True)
     finally:
-        close = getattr(stream, "aclose", None)
-        if close is not None:
-            with suppress(Exception):
-                await close()
-    if final is None:
+        try:
+            if close := getattr(stream, "aclose", None):
+                with suppress(Exception):
+                    async with asyncio.timeout(2):
+                        await close()
+        finally:
+            if recorder is not None:
+                await recorder.finish_critic(run_id, call_id, final, status)
+    if status != "completed":
         return CriticVerdict(passed=True)
     text = "\n".join(block.text for block in final.content if isinstance(block, TextContent)).strip()
     return parse_critic_response(text)

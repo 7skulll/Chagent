@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import signal as signals
 import sys
-from time import monotonic
+from time import monotonic, time_ns
 from uuid import uuid4
 
 from chagent.domain.messages import JsonObject, TextContent
@@ -28,7 +28,7 @@ MAX_MESSAGE_CHARS = 600
 MAX_TRACEBACK_CHARS = 800
 
 
-def detect_suite(workspace: Path) -> str:
+def detect_suite(workspace: Path, *, fallback: str = "pytest") -> str:
     """Pick a runner from the files present; never guesses beyond a clear signal."""
     from chagent.tools.workspace import WorkspaceFS
     filesystem = WorkspaceFS(workspace)
@@ -38,7 +38,7 @@ def detect_suite(workspace: Path) -> str:
             try:
                 if "pytest" in filesystem.read(marker).decode("utf-8", errors="replace"):
                     return "pytest"
-            except OSError:
+            except (OSError, ValueError):
                 pass
     if (workspace / "go.mod").is_file():
         return "go"
@@ -53,17 +53,18 @@ def detect_suite(workspace: Path) -> str:
         try:
             import json
 
-            scripts = json.loads(filesystem.read("package.json").decode("utf-8")).get("scripts") or {}
+            package_data = json.loads(filesystem.read("package.json").decode("utf-8"))
+            scripts = package_data.get("scripts") if isinstance(package_data, dict) else {}
         except (OSError, ValueError):
             scripts = {}
-        if "test" in scripts:
+        if isinstance(scripts, dict) and "test" in scripts:
             return "npm"
     for directory in ("tests", "test"):
         if any((workspace / directory).glob("test*.py")):
             return "unittest"
     if any(workspace.glob("test_*.py")):
         return "unittest"
-    return "pytest"
+    return fallback
 
 
 def _python(workspace: Path) -> str:
@@ -92,12 +93,70 @@ def build_command(suite: str, workspace: Path, selection: str | None) -> list[st
         return ["mvn", "-B", "-ntp", "test"] + ([f"-Dtest={selection}"] if selection else [])
     if suite == "gradle":
         executable = "./gradlew" if (workspace / "gradlew").is_file() else "gradle"
-        return [executable, "test", "--console=plain"] + (["--tests", selection] if selection else [])
+        return [executable, "test", "--console=plain", "--info"] + (["--tests", selection] if selection else [])
     if suite == "go":
-        return ["go", "test", "./..."] + (["-run", selection] if selection else [])
+        return ["go", "test", "-v", "./..."] + (["-run", selection] if selection else [])
     if suite == "cargo":
         return ["cargo", "test", "-q"] + ([selection] if selection else [])
     raise ValueError(f"Unsupported suite: {suite}")
+
+
+def summarize_external(suite: str, output: str) -> dict:
+    """Require positive runner evidence. A successful build alone proves nothing."""
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    if suite == "go":
+        passed = len(re.findall(r"^--- PASS: ", output, re.M))
+        return {"passed": passed, "failed": len(re.findall(r"^--- FAIL: ", output, re.M)), "errors": 0}
+    if suite == "maven":
+        rows = re.findall(r"Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)", output)
+        if rows:
+            total, failed, errors, skipped = map(int, rows[-1])
+            return {"passed": total - failed - errors - skipped, "failed": failed, "errors": errors}
+    if suite == "gradle":
+        totals = re.findall(r"(\d+) tests? completed(?:, (\d+) failed)?(?:, (\d+) skipped)?", output)
+        if totals:
+            total, failed, skipped = (int(x or 0) for x in totals[-1])
+            return {"passed": total - failed - skipped, "failed": failed, "errors": 0}
+        rows = re.findall(r"^\S.* > .* (PASSED|FAILED|SKIPPED)$", output, re.M)
+        return {"passed": rows.count("PASSED"), "failed": rows.count("FAILED"), "errors": 0}
+    if suite in {"cargo", "npm"}:
+        summaries = [line for line in output.splitlines() if re.search(
+            r"test result:|^\s*Tests\s*:?\s+|^# (pass|fail) |^\s*\d+ (passing|failing)", line)]
+        text = "\n".join(summaries)
+
+        def total(pattern):
+            return sum(int(n) for n in re.findall(pattern, text))
+
+        return {"passed": total(r"(\d+) (?:passed|passing)") + total(r"# pass (\d+)"),
+                "failed": total(r"(\d+) (?:failed|failing)") + total(r"# fail (\d+)"), "errors": 0}
+    return {}
+
+
+def gradle_report_counts(fs, started_ns: int) -> dict:
+    """Gradle can omit successful test totals. Use only fresh local JUnit reports."""
+    totals = {"passed": 0, "failed": 0, "errors": 0}
+    directory = ("build", "test-results", "test")
+    try:
+        for parts, is_dir in fs.walk(directory, max_paths=1000, max_depth=4):
+            if is_dir or not parts[-1].startswith("TEST-") or not parts[-1].endswith(".xml"):
+                continue
+            path = "/".join(parts)
+            with fs.parent(path) as (parent, name):
+                if os.stat(name, dir_fd=parent, follow_symlinks=False).st_mtime_ns < started_ns:
+                    continue
+            # Only the bounded opening tag is needed. Do not expand XML entities.
+            head = fs.read_prefix(path, 4096).decode("utf-8", "replace")
+            tag = re.match(r"\s*(?:<\?xml[^>]*>\s*)?<testsuite\s+([^>]+)>", head)
+            if not tag:
+                return {}
+            fields = dict(re.findall(r'\b(tests|skipped|failures|errors)="(\d{1,9})"', tag[1]))
+            tests, skipped, failed, errors = (int(fields[k]) for k in ("tests", "skipped", "failures", "errors"))
+            totals["passed"] += tests - skipped - failed - errors
+            totals["failed"] += failed
+            totals["errors"] += errors
+    except (OSError, KeyError, ValueError):
+        return {}
+    return totals
 
 
 def _count(text: str, word: str) -> int:
@@ -242,7 +301,8 @@ class RunTestsTool(AgentTool):
         if signal is not None and signal.is_set():
             raise asyncio.CancelledError()
         from chagent.tools.workspace import WorkspaceFS
-        workspace = WorkspaceFS(context.workspace, expected_identity=context.workspace_identity).root
+        filesystem = WorkspaceFS(context.workspace, expected_identity=context.workspace_identity)
+        workspace = filesystem.root
         suite = params.get("suite", "auto")
         suite = detect_suite(workspace) if suite == "auto" else suite
         command = build_command(suite, workspace, params.get("selection"))
@@ -256,6 +316,7 @@ class RunTestsTool(AgentTool):
                          "PYTHONPYCACHEPREFIX": str(Path(child_env["TMPDIR"]) / ("pycache-" + uuid4().hex))}
         timeout = params.get("timeout_ms", 300_000 if suite in {"maven", "gradle"} else 120_000) / 1000
         argv, sandbox_record = ["/bin/sh", "-c", " ".join(_quote(part) for part in command)], {}
+        started_ns = time_ns()
         started = monotonic()
         captured, trailing = bytearray(), bytearray()
         daemon_res = None
@@ -342,15 +403,19 @@ class RunTestsTool(AgentTool):
         duration = (monotonic() - started) * 1000
         counts, failures = (summarize_unittest(output) if suite == "unittest"
                             else summarize_pytest(output) if suite == "pytest"
-                            else ({}, []))
-        if not counts and not failures and (returncode != 0 or timed_out):
+                            else (summarize_external(suite, output), []))
+        if suite == "gradle" and not any(counts.values()) and not timed_out:
+            counts = await asyncio.to_thread(gradle_report_counts, filesystem, started_ns)
+        if not failures and (returncode != 0 or timed_out):
             # Unknown runner output: keep the tail, which holds the summary line.
             tail = [line for line in output.strip().splitlines() if line.strip()][-8:]
             failures = [{"name": "output", "message": line[:MAX_MESSAGE_CHARS]} for line in tail[-3:]]
         kept = failures[:params.get("max_failures", 5)]
         verdict = "timed out" if timed_out else ("passed" if returncode == 0 else "failed")
         # Exit zero alone cannot establish that a check actually ran.
-        if verdict == "passed" and counts and not counts["passed"]:
+        if verdict == "passed" and (counts.get("failed") or counts.get("errors")):
+            verdict = "failed"
+        elif verdict == "passed" and not counts.get("passed"):
             verdict = "inconclusive"
         header = [f"Suite: {suite} ({' '.join(command)})", f"Result: {verdict} (exit {returncode}) "
                                                           f"in {duration:.0f}ms"]
@@ -366,9 +431,9 @@ class RunTestsTool(AgentTool):
         tail = output.strip()[-OUTPUT_TAIL_CHARS:] if returncode != 0 or timed_out else ""
         text = "\n".join(header) + ("\n--- output tail ---\n" + tail if tail else "")
         return AgentToolResult(
-            content=[TextContent(text)], is_error=timed_out or returncode != 0,
+            content=[TextContent(text)], is_error=verdict in {"failed", "timed out"},
             outcome_unknown=timed_out,
-            details={"suite": suite, "command": command, "exit_code": returncode,
+            details={"suite": suite, "selection": params.get("selection", ""), "command": command, "exit_code": returncode,
                      "duration_ms": round(duration, 1), "counts": counts,
                      "failures": failures[:20], "timed_out": timed_out,
                      **({"boundary": sandbox_record} if sandbox_record else {}),

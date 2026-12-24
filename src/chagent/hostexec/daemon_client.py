@@ -54,9 +54,12 @@ class ContainerDaemonClient:
 
     @classmethod
     def for_container(cls, container_name: str) -> "ContainerDaemonClient":
+        from chagent.hostexec import command_worker
+        # Load the same per-invocation supervisor used by the one-shot path.
+        worker = Path(command_worker.__file__).read_text()
         return cls([
             "docker", "exec", "-i", container_name,
-            "/app/.venv/bin/python", "-I", "-c", command_daemon_source(),
+            "/app/.venv/bin/python", "-I", "-c", command_daemon_source(), worker,
         ])
 
     @property

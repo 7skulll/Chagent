@@ -34,7 +34,7 @@ class ModelRequest:
     messages: list[Message]
     max_tokens: int | None = None
     temperature: float | None = None
-    purpose: Literal["task", "summary", "memory"] = "task"
+    purpose: Literal["task", "summary", "memory", "diff_critic"] = "task"
     workspace: Path | None = None
     run_id: UUID | None = None
     session_id: UUID | None = None

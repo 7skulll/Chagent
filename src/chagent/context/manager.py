@@ -12,7 +12,7 @@ from chagent.agent.types import RunState
 from chagent.context.builder import BasicContextBuilder, BuiltContext, ContextBudgetError
 from chagent.context.compactor import (
     COMPACTION_FRESH_WINDOW, COMPACTION_SUMMARY, ContextCompactor, CompactionError, MemoryCalls,
-    PROMPT_VERSION, FRESH_WINDOW_MODEL, FRESH_WINDOW_VERSION, fresh_window_content,
+    PROMPT_VERSION, FRESH_WINDOW_MODEL, FRESH_WINDOW_VERSION, fresh_window_content, refresh_working_set, WORKING_SET_MARKER,
 )
 from chagent.context.projection import ProjectionCache
 from chagent.context.segments import exchanges
@@ -42,6 +42,7 @@ class _Inputs:
     recovery: RecoveryNote | None
     environment: str | None
     observed: ObservedUsage | None
+    versions: dict | None = None
 
 
 @dataclass(slots=True)
@@ -374,7 +375,7 @@ class ContextManager:
         run's cache is released with it.
         """
 
-        async def build(summary, observed):
+        async def render(summary, observed):
             return await self.builder.build(history, model, tools, task_state=inputs.task_state,
                                             current_run_id=run_id, summary=summary, allow_over_budget=True,
                                             cache=cache if cache is not None else self._cache(run_id),
@@ -382,6 +383,22 @@ class ContextManager:
                                             environment=inputs.environment, mode=prompt_mode,
                                             other_modes=other_modes, observed=observed, scale=scale,
                                             deferred=deferred)
+
+        async def build(summary, observed):
+            if not summary or not summary.content or not run_id or summary.source_run_id != run_id:
+                return await render(summary, observed)
+            limit = min(self.policy.max_summary_tokens, self.builder.input_budget(model) // 4)
+            content = refresh_working_set(summary.content, history, run_id, inputs.versions,
+                                          self.builder.counter, limit, self.policy.retained_user_requests)
+            result = await render(replace(summary, content=content), observed)
+            if result.snapshot.token_estimate > result.snapshot.input_budget and WORKING_SET_MARKER in content:
+                # Reprice once without optional details. Never retry the same overfull projection.
+                overflow = result.snapshot.token_estimate - result.snapshot.input_budget
+                reduced = refresh_working_set(summary.content, history, run_id, inputs.versions,
+                                              self.builder.counter, max(0, limit - overflow),
+                                              self.policy.retained_user_requests, minimal=True)
+                result = await render(replace(summary, content=reduced), None)
+            return result
 
         return build
 
@@ -552,7 +569,7 @@ class ContextManager:
     async def _inputs(self, session_id: UUID, run_id: UUID, state: RunState | None) -> _Inputs:
         if state is not None:
             return _Inputs(state.history, state.task_state, state.summary, state.recovery,
-                           state.environment, state.observed)
+                           state.environment, state.observed, state.file_versions.digests.copy())
         return _Inputs(
             await self.conversations.messages(session_id, current_run=run_id, project_artifacts=True),
             await self.conversations.task_state(session_id),

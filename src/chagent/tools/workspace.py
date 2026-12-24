@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import stat
 from threading import RLock
+from time import monotonic
 from functools import wraps
 from uuid import uuid4
 
@@ -87,15 +88,22 @@ class WorkspaceFS:
         with self.directory(parts[:-1]) as descriptor:
             yield descriptor, parts[-1]
 
-    def _read_at(self, parent: int, name: str, limit: int = MAX_FILE_BYTES) -> tuple[bytes, int]:
+    def _read_at(self, parent: int, name: str, limit: int = MAX_FILE_BYTES, *, prefix=False) -> tuple[bytes, int]:
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(descriptor, "rb") as stream:
             info = os.fstat(stream.fileno())
             validate_file_identity(info)
             data = stream.read(limit + 1)
-            if len(data) > limit:
+            if not prefix and len(data) > limit:
                 raise ValueError(f"File exceeds the {limit} byte file-tool limit")
             return data, stat.S_IMODE(info.st_mode) & 0o777
+
+    def read_prefix(self, path: str, limit: int) -> bytes:
+        """Bounded preview, with the same identity checks as a full read."""
+        if not 0 <= limit <= MAX_FILE_BYTES:
+            raise ValueError("Invalid file preview size")
+        with self.parent(path) as (parent, name):
+            return self._read_at(parent, name, limit, prefix=True)[0][:limit]
 
     def read(self, path: str, *, limit: int = MAX_FILE_BYTES) -> bytes:
         """Read one file; ``limit`` is raised only for formats that get parsed."""
@@ -158,14 +166,18 @@ class WorkspaceFS:
             os.unlink(name, dir_fd=parent)
             os.fsync(parent)
 
-    def walk(self, parts=(), *, skipped=frozenset(), max_paths=50_000, max_depth=None):
+    def walk(self, parts=(), *, skipped=frozenset(), max_paths=50_000, max_depth=None, deadline=None):
         pending = [parts]
         visited = 0
         while pending:
             current = pending.pop()
             with self.directory(current) as descriptor:
                 with os.scandir(descriptor) as entries:
-                    for entry in sorted(entries, key=lambda e: e.name):
+                    # Budgeted map scans sort the bounded result after traversal.
+                    ordered = sorted(entries, key=lambda e: e.name) if deadline is None else entries
+                    for entry in ordered:
+                        if deadline is not None and monotonic() >= deadline:
+                            return
                         visited += 1
                         if visited > max_paths:
                             raise ValueError("Workspace search path limit exceeded; narrow the base")

@@ -83,6 +83,21 @@ class CommandDaemonTests(unittest.IsolatedAsyncioTestCase):
         # 10 warm invocations should complete well under 2 seconds total.
         self.assertLess(elapsed_ms, 2000)
 
+    async def test_concurrent_exit_status_survives_early_output_close(self):
+        async def run_one(code):
+            result = await self.client.run(
+                invocation=f"exit-{code}",
+                argv=["/bin/sh", "-c", f"exec >/dev/null 2>&1; sleep .05; exit {code}"],
+                cwd=str(self.root), env={"PATH": "/usr/bin:/bin", "HOME": str(self.root)},
+                control=str(self.root / f"ctrl-exit-{code}"), timeout_seconds=5,
+                on_chunk=lambda _: None,
+            )
+            self.assertTrue(result.cleanup_confirmed)
+            return result.exit_code
+
+        codes = list(range(1, 17))
+        self.assertEqual(await asyncio.gather(*(run_one(code) for code in codes)), codes)
+
     async def test_timeout_kills_process_group(self):
         chunks = bytearray()
         res = await self.client.run(

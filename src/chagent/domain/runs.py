@@ -55,3 +55,4 @@ class RunResult:
     message: AssistantMessage | None
     end_reason: RunEndReason = "model_stop"
     tool_results: list[ToolResultMessage] = field(default_factory=list)
+    verification_outcome: str | None = None

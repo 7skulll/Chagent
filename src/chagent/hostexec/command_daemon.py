@@ -1,10 +1,8 @@
 """Persistent in-container command daemon communicating via framed JSON-lines.
 
-Eliminates per-command ``docker exec`` and Python interpreter cold-start
-overhead by keeping a single lightweight selector loop alive per workspace
-container. Each invocation runs in its own session (``start_new_session=True``)
-so its entire process tree can be signalled and reaped on completion, timeout,
-or host cancellation.
+Avoids per-command ``docker exec`` by keeping one selector loop per container. Linux
+containers run a separate child subreaper per invocation so descendants that
+create new sessions remain attributable even when commands overlap.
 """
 import base64
 import ctypes
@@ -34,16 +32,6 @@ def _write_json(obj):
     line = json.dumps(obj, separators=(",", ":")) + "\n"
     sys.stdout.write(line)
     sys.stdout.flush()
-
-
-def _reap_nonblocking():
-    while True:
-        try:
-            pid, _ = os.waitpid(-1, os.WNOHANG)
-            if pid <= 0:
-                break
-        except ChildProcessError:
-            break
 
 
 def _linux_session_pids(sid):
@@ -80,12 +68,17 @@ def _kill_invocation(proc):
             pass
     deadline = time.monotonic() + 4.0
     while time.monotonic() < deadline:
-        _reap_nonblocking()
+        # Only Popen may reap its own leader. A global wait steals sibling statuses.
         if proc.poll() is not None:
             survivors = _linux_session_pids(pid)
             if not survivors:
                 return True
             for spid in survivors:
+                try:
+                    if os.waitpid(spid, os.WNOHANG)[0]:
+                        continue
+                except ChildProcessError:
+                    pass
                 try:
                     os.kill(spid, signal.SIGKILL)
                 except OSError:
@@ -124,8 +117,26 @@ def _save_state(control_dir, payload):
         pass
 
 
+def _finish_worker(inv):
+    # The invocation supervisor owns its descendants and its state file.
+    # Never waitpid(-1) here: that could consume a sibling's exit status.
+    try:
+        if inv.timed_out or inv.cancelled:
+            inv.proc.terminate()
+        inv.proc.wait(timeout=5)
+        state = json.loads((Path(inv.control) / "state.json").read_text())
+        if state.get("pid") != inv.proc.pid or state.get("phase") != "done":
+            return False
+        inv.timed_out |= bool(state.get("timed_out"))
+        return True
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
 def main():
-    _enable_subreaper()
+    worker = sys.argv[1] if len(sys.argv) > 1 else None
+    if not worker:
+        _enable_subreaper()
     sel = selectors.DefaultSelector()
     stdin_fd = sys.stdin.fileno()
     os.set_blocking(stdin_fd, False)
@@ -145,13 +156,14 @@ def main():
                 inv.proc.stdout.close()
             except OSError:
                 pass
-        cleanup_ok = _kill_invocation(inv.proc)
+        cleanup_ok = _finish_worker(inv) if worker else _kill_invocation(inv.proc)
         code = inv.proc.poll()
         exit_code = 124 if inv.timed_out else 143 if inv.cancelled else (code if code is not None and code >= 0 else 1)
-        _save_state(inv.control, {
-            "pid": inv.proc.pid, "phase": "done", "exit_code": exit_code,
-            "timed_out": inv.timed_out, "cancelled": inv.cancelled,
-        })
+        if not worker:
+            _save_state(inv.control, {
+                "pid": inv.proc.pid, "phase": "done", "exit_code": exit_code,
+                "timed_out": inv.timed_out, "cancelled": inv.cancelled,
+            })
         active.pop(inv.id, None)
         _write_json({
             "id": inv.id, "type": "done", "exit_code": exit_code,
@@ -179,6 +191,8 @@ def main():
             control = msg.get("control")
             timeout = float(msg.get("timeout", 600.0))
             argv = msg["argv"]
+            if worker:
+                argv = [sys.executable, "-I", "-c", worker, "run", control, str(timeout), *argv]
             if control:
                 Path(control).mkdir(parents=True, mode=0o700, exist_ok=True)
             if env and env.get("HOME"):
@@ -196,7 +210,8 @@ def main():
                     "cleanup_confirmed": True,
                 })
                 return True
-            _save_state(control, {"pid": proc.pid, "phase": "running"})
+            if not worker:
+                _save_state(control, {"pid": proc.pid, "phase": "running"})
             os.set_blocking(proc.stdout.fileno(), False)
             inv = _Invocation(inv_id, proc, control, time.monotonic() + timeout)
             active[inv_id] = inv
@@ -259,10 +274,15 @@ def main():
                             "data": base64.b64encode(data).decode("ascii"),
                         })
                     else:
+                        # EOF can precede process exit. Preserve the real status even
+                        # when the child closes its output early and keeps running.
                         inv.eof = True
-                        finish(inv)
+                        sel.unregister(inv.proc.stdout)
             for inv in list(active.values()):
-                if inv.proc.poll() is not None and not inv.eof:
+                if inv.proc.poll() is not None:
+                    if inv.eof:
+                        finish(inv)
+                        continue
                     # Drain any remaining buffered bytes before closing.
                     while True:
                         try:

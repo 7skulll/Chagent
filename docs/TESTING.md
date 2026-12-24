@@ -52,6 +52,26 @@ env -u NODE_OPTIONS PYTHONPATH=src .venv/bin/python -m unittest \
   tests/test_run_tests_tool.py -q
 ```
 
+### M2 编码质量与验收专项
+
+```sh
+env -u NODE_OPTIONS CHAGENT_TEST_DATABASE_URL=postgresql:///chagent \
+  PYTHONPATH=src:.:tests .venv/bin/python -m unittest \
+  test_m2_quality_and_context test_work_plan test_run_tests_tool test_run_state \
+  test_compaction test_compaction_fresh_window test_speculative_compaction -q
+```
+
+统一模式下，先看 `run_events` 中的 `verification_outcome`，再结合 `runs.status` 判断执行情况。执行正常结束时仍可能有未验证改动。回归测试需同时核对事件、返回结果与持久化警示。
+
+- `completed_verified` 表示无待验证源码或修改后验证已通过且无遗留失败。
+- `completed_partial` 列出未验证源码。达到两次拦截上限也必须保留这些路径。
+- `verification_failed` 记录失败的套件、选择范围、用例及退出码。
+- `unverifiable` 记录用户豁免、权限、环境或预算等原因。
+
+`CHAGENT_COMPLETION_GATE=off` 关闭追加拦截，仍记录验证状态。统一模式默认注册只读工具 `repo_map`，可通过 `CHAGENT_REPO_MAP=off` 关闭。项目约定默认从工作区根加载。调用 `create_runner` 时可用 `working_directory` 指定约定作用域，目录必须位于工作区内。`CHAGENT_LOAD_AGENTS_MD=false` 关闭加载。
+
+`CHAGENT_DIFF_CRITIC` 默认关闭。开启后，已通过门禁且达到阈值的任务最多发出一次独立审查请求。用 `model_calls.request->>'purpose' = 'diff_critic'` 核对调用及费用。专项测试使用模拟模型，不产生模型费用。
+
 ### L3 Docker 专项测试
 
 ```sh
@@ -64,8 +84,9 @@ env -u NODE_OPTIONS CHAGENT_TEST_DOCKER=1 \
 ### Terminal-Bench 桥接测试
 
 ```sh
-env -u NODE_OPTIONS PYTHONPATH=src:. \
-  .venv/bin/python -m unittest eval/benchmarks/terminal_bench/tests/test_tb23.py -q
+env -u NODE_OPTIONS CHAGENT_TEST_DATABASE_URL=postgresql:///chagent PYTHONPATH=src:.:tests \
+  eval/benchmarks/terminal_bench/.venv/bin/python -m unittest discover \
+  -s eval/benchmarks/terminal_bench/tests -q
 ```
 
 ---
