@@ -44,24 +44,39 @@ def payload_of(row) -> dict:
     return openai_payload(built)
 
 
+def _strip_cache_control(value):
+    if isinstance(value, dict):
+        return {k: _strip_cache_control(v) for k, v in value.items() if k != "cache_control"}
+    if isinstance(value, list):
+        return [_strip_cache_control(item) for item in value]
+    return value
+
+
 def sections(payload: dict) -> list[tuple[str, str]]:
     """The request in prompt order, as labelled chunks with stable names.
 
     The chat-completions adapter carries the system prompt as ``messages[0]``
     while the Anthropic one uses a top-level key. Both are folded into one
     ``system`` chunk so a break is attributed the same way for either adapter.
+    Sliding ``cache_control`` markers are ignored when attributing prefix breaks.
     """
     system = payload.get("system")
+    if isinstance(system, list):
+        if all(isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+               for block in system):
+            system = "\n\n".join(block["text"] for block in system)
+        else:
+            system = json.dumps(_strip_cache_control(system), ensure_ascii=False, sort_keys=True)
     messages = list(payload.get("messages") or [])
     if not system and messages and messages[0].get("role") == "system":
         content = messages.pop(0).get("content")
         system = content if isinstance(content, str) else json.dumps(
-            content, ensure_ascii=False, sort_keys=True)
+            _strip_cache_control(content), ensure_ascii=False, sort_keys=True)
     chunks = [("system", system or "")]
-    chunks.append(("tools", json.dumps(payload.get("tools"), ensure_ascii=False, sort_keys=True)))
+    chunks.append(("tools", json.dumps(_strip_cache_control(payload.get("tools")), ensure_ascii=False, sort_keys=True)))
     for index, message in enumerate(messages):
         chunks.append((f"message #{index} ({message.get('role')})",
-                       json.dumps(message, ensure_ascii=False, sort_keys=True)))
+                       json.dumps(_strip_cache_control(message), ensure_ascii=False, sort_keys=True)))
     return chunks
 
 

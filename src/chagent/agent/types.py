@@ -13,6 +13,7 @@ from chagent.domain.summaries import SessionSummary
 from chagent.domain.tools import Tool
 from chagent.domain.usage import Usage
 from chagent.tools.context import DeferredTools
+from chagent.tools.registry import ToolRegistry
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +58,17 @@ class RunState:
     # declarations, an installed summary), because then it no longer describes
     # what the next request will contain.
     observed: ObservedUsage | None = None
+
+    def refresh_tools(self, registry: ToolRegistry) -> None:
+        """Invalidate the prompt anchor exactly when the visible declarations change."""
+        key = (registry.revision, len(self.deferred.names))
+        if key == self.declared_key:
+            return
+        self.tools = registry.declarations(self.deferred.names)
+        self.declared_key = key
+        self.tool_revision += 1
+        self.context_revision += 1
+        self.observed = None
 
     @property
     def current_input(self) -> StoredMessage:

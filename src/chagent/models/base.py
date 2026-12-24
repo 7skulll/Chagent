@@ -37,6 +37,7 @@ class ModelRequest:
     purpose: Literal["task", "summary", "memory"] = "task"
     workspace: Path | None = None
     run_id: UUID | None = None
+    session_id: UUID | None = None
 
 
 class ModelClient(Protocol):

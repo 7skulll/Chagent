@@ -2,6 +2,7 @@
 
 import json
 
+from chagent.agent.turn_note import is_turn_note
 from chagent.domain.messages import (
     AssistantMessage, ImageContent, Message, SystemMessage, TextContent,
     ThinkingContent, ToolCall, ToolResultMessage, UserMessage,
@@ -94,10 +95,19 @@ def openai_payload(request: ModelRequest, *, reasoning_replay: bool = False) -> 
     return body
 
 
+_EPHEMERAL_CACHE = {"type": "ephemeral"}
+_CACHEABLE_ANTHROPIC_BLOCKS = frozenset({"text", "image", "document", "tool_use", "tool_result"})
+
+
 def anthropic_payload(request: ModelRequest) -> dict:
     system, tools, history = normalize(request)
     messages = []
+    # Track the last cacheable content block that precedes any trailing
+    # harness turn_note so per-turn progress notes never invalidate the
+    # cached conversation prefix.
+    last_stable_block: dict | None = None
     for message in history:
+        transient_note = is_turn_note(message)
         if isinstance(message, UserMessage):
             blocks = [TextContent(message.content)] if isinstance(message.content, str) else message.content
             item = {"role": "user", "content": [_anthropic_content(block) for block in blocks]}
@@ -121,15 +131,24 @@ def anthropic_payload(request: ModelRequest) -> dict:
                 "type": "tool_result", "tool_use_id": message.tool_call_id,
                 "content": [_anthropic_content(block) for block in message.content], "is_error": message.is_error,
             }]}
+        if not transient_note:
+            for block in reversed(item["content"]):
+                if block.get("type") in _CACHEABLE_ANTHROPIC_BLOCKS:
+                    last_stable_block = block
+                    break
         if messages and messages[-1]["role"] == item["role"]:
             messages[-1]["content"].extend(item["content"])
         else:
             messages.append(item)
+    if last_stable_block is not None:
+        last_stable_block["cache_control"] = dict(_EPHEMERAL_CACHE)
     body = {"model": request.model.id, "messages": messages, "max_tokens": request.max_tokens or request.model.max_tokens, "stream": True}
     if system:
-        body["system"] = system
+        body["system"] = [{"type": "text", "text": system, "cache_control": dict(_EPHEMERAL_CACHE)}]
     if tools:
-        body["tools"] = [{"name": tool.name, "description": tool.description, "input_schema": tool.parameters} for tool in tools]
+        tool_defs = [{"name": tool.name, "description": tool.description, "input_schema": tool.parameters} for tool in tools]
+        tool_defs[-1]["cache_control"] = dict(_EPHEMERAL_CACHE)
+        body["tools"] = tool_defs
     if request.temperature is not None:
         body["temperature"] = request.temperature
     return body

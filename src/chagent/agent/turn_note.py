@@ -24,7 +24,7 @@ FINISH_AT = 0.8
 PREFIX = "[turn "
 
 
-def turn_note(iteration: int, max_turns: int) -> str:
+def turn_note(iteration: int, max_turns: int, *, next_step: str = "") -> str:
     """The note for a zero-based ``iteration`` of a ``max_turns`` loop."""
     if iteration < 0 or max_turns < 1:
         raise ValueError("Turn note needs a nonnegative iteration and a positive limit")
@@ -36,6 +36,10 @@ def turn_note(iteration: int, max_turns: int) -> str:
     # It sits after the last tool result, so it must say plainly that it is not
     # a new instruction: the model is meant to continue its own task, not to
     # answer this line.
+    if next_step:
+        if not remaining:
+            next_step = "Answer now with evidence, unresolved checks and any blockers."
+        return f"{label} Harness progress note, not a new request. {left}. {next_step}"
     if ratio >= FINISH_AT:
         return (f"{label} Harness progress note, not a new request. {left}. "
                 "Stop exploring: make the smallest change that finishes the task, verify once, "

@@ -19,7 +19,10 @@ from chagent.storage.repositories import ConversationRepository
 from chagent.tools.base import AgentTool, AgentToolResult
 from chagent.tools.registry import ToolRegistry
 from eval.budgets import BudgetClient
-from eval.benchmarks.terminal_bench.live_policy import LiveDiagnosticBudget
+from eval.benchmarks.terminal_bench.live_policy import (
+    LiveDiagnosticBudget,
+    can_grade_budget_stop,
+)
 from eval.integrity import publish
 from eval.manifests import sha256_json, sha256_text
 
@@ -323,6 +326,7 @@ class ChagentTerminalAgent(BaseAgent):
                 context.metadata = binding
 
             end_reason = None
+            budget_handoff = False
             try:
                 result = await runner.run(
                     session_id, instruction, on_started=on_started
@@ -339,7 +343,9 @@ class ChagentTerminalAgent(BaseAgent):
                     )
             except RunFailedError as error:
                 end_reason = error.end_reason
-                raise
+                if not live or not can_grade_budget_stop(error, guard, execution):
+                    raise
+                budget_handoff = True
             except asyncio.CancelledError:
                 end_reason = "user_cancelled"
                 raise
@@ -359,6 +365,7 @@ class ChagentTerminalAgent(BaseAgent):
                                 "usage": guard.token_totals,
                                 "budget_violation": guard.violation,
                                 "known_cost_usd": round(guard.spent, 9),
+                                "budget_handoff": budget_handoff,
                             }
                             if live
                             else {}

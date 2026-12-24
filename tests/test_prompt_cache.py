@@ -70,6 +70,14 @@ class CacheAuditTests(unittest.TestCase):
         report = audit(rows)
         self.assertEqual([broken["section"] for broken in report["breaks"]], ["system"])
 
+    def test_anthropic_sliding_cache_control_does_not_report_false_break(self):
+        history = [SystemMessage("rules", 0), UserMessage("hi", 0), assistant("ok")]
+        rows = [row(0, request(*history, api="anthropic-messages")),
+                row(1, request(*history, UserMessage("next", 0), api="anthropic-messages"))]
+        report = audit(rows)
+        self.assertEqual(report["breaks"], [])
+        self.assertGreater(report["reusable"], 0.5)
+
     def test_no_calls_recorded_yields_empty_facts(self):
         report = audit([])
         self.assertIsNone(report["hit"])

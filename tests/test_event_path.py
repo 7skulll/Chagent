@@ -99,6 +99,31 @@ class WriterTests(unittest.IsolatedAsyncioTestCase):
             producer.cancel()
             await asyncio.gather(producer, return_exceptions=True)
 
+    async def test_close_wakes_a_blocked_producer_without_accepting_its_delta(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        saved = []
+
+        async def save(text, count):
+            entered.set()
+            await release.wait()
+            saved.append((text, count))
+
+        writer = TextStreamWriter(save, batch_bytes=4, capacity_bytes=4)
+        self.addAsyncCleanup(writer.stop)
+        await writer.append("😀")
+        await asyncio.wait_for(entered.wait(), 1)
+        blocked = asyncio.create_task(writer.append("x"))
+        await asyncio.sleep(0)
+        self.assertFalse(blocked.done())
+        closing = asyncio.create_task(writer.close())
+        try:
+            with self.assertRaisesRegex(RuntimeError, "closing"):
+                await asyncio.wait_for(blocked, 1)
+        finally:
+            release.set()
+            await asyncio.wait_for(closing, 1)
+        self.assertEqual(saved, [("😀", 1)])
+
     async def test_failed_write_releases_flush_and_capacity_waiters(self):
         entered = asyncio.Event()
 

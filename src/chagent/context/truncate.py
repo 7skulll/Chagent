@@ -11,7 +11,7 @@ tells the model how to ask for the rest. Head and tail are kept because failures
 read from the top and summaries/exit codes read from the bottom.
 """
 
-from chagent.context.tokens import estimate_tokens
+from chagent.context.tokens import ASCII_BYTES_PER_TOKEN, estimate_tokens
 
 
 MARKER = ("\n\n[... {omitted} characters omitted from the middle of this tool result. "
@@ -31,12 +31,16 @@ def truncate_middle(text: str, max_tokens: int) -> tuple[str, int]:
     """
     if max_tokens < 1:
         raise ValueError("Tool result token limit must be positive")
-    if estimate_tokens(text) <= max_tokens:
+    if len(text) <= max_tokens * ASCII_BYTES_PER_TOKEN and estimate_tokens(text) <= max_tokens:
         return text, 0
     budget = max_tokens - estimate_tokens(MARKER.format(omitted=len(text)))
     budget = max(1, budget)
     # Largest k such that the kept head and tail fit the remaining budget.
-    low, high = 0, len(text) // 2
+    # ASCII is the cheapest possible input. Never scan the discarded middle
+    # of a huge result, even on the first binary-search probe.
+    low, high = 0, min(len(text), budget * ASCII_BYTES_PER_TOKEN) // 2
+    if text.isascii():
+        low = high
     while low < high:
         middle = (low + high + 1) // 2
         if estimate_tokens(text[:middle] + text[-middle:]) <= budget:

@@ -330,3 +330,42 @@ class ContainerLifecycleTests(TestCase):
             self.assertEqual(sandbox.reap_terminal_scratch.await_count, 2)
             self.assertEqual(sandbox.reap_orphan_containers.await_count, 1)
         asyncio.run(check())
+
+    def test_wrap_caches_container_readiness_per_run_and_clean_exit_skips_stop(self):
+        async def check():
+            sandbox = Sandbox(SandboxSettings(containerized=True, host_controller=True))
+            owner = uuid4()
+            with TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                name = sandbox.container_name(root)
+                sandbox._environments[name] = {"container_id": "cid", "image_id": "img", "image_stale": False}
+                with patch.object(sandbox, "ensure_container", AsyncMock(return_value=name)) as ensure, \
+                     patch.object(sandbox, "_docker", AsyncMock(return_value=(0, ""))) as docker:
+                    records = []
+                    for _ in range(5):
+                        _, rec = await sandbox.wrap(["true"], root, owner=owner)
+                        records.append(rec)
+                    self.assertEqual(ensure.await_count, 1)
+                    # Clean exit confirms cleanup without spawning docker exec ... stop
+                    await sandbox.finish_invocation(records[0], clean_exit=True)
+                    self.assertTrue(records[0]["cleanup_confirmed"])
+                    docker.assert_not_awaited()
+                    # Non-clean exit still runs docker exec ... stop
+                    await sandbox.finish_invocation(records[1], clean_exit=False)
+                    self.assertTrue(records[1]["cleanup_confirmed"])
+                    self.assertEqual(docker.await_count, 1)
+                    self.assertEqual(docker.await_args.args[:2], ("exec", name))
+                    # Release clears per-run verification cache
+                    await sandbox.release(owner)
+                    self.assertNotIn(str(owner), sandbox._verified_runs)
+        asyncio.run(check())
+
+    def test_image_stale_caches_docker_image_inspect_within_ttl(self):
+        async def check():
+            sandbox = Sandbox(SandboxSettings(containerized=True, host_controller=True))
+            with patch.object(sandbox, "_docker", AsyncMock(return_value=(0, "sha256:abc\n"))) as docker:
+                self.assertFalse(await sandbox.image_stale("sha256:abc"))
+                self.assertTrue(await sandbox.image_stale("sha256:other"))
+                self.assertFalse(await sandbox.image_stale("sha256:abc"))
+                self.assertEqual(docker.await_count, 1)
+        asyncio.run(check())

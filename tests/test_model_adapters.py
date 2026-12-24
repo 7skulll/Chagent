@@ -291,3 +291,25 @@ class TranscriptTests(unittest.TestCase):
         request.messages.insert(3, AssistantMessage([ThinkingContent("old private reasoning", "old signature"), TextContent("answer")],
                                                     "other-api", "other-provider", "other-model", 3, "stop"))
         self.assertNotIn("old signature", json.dumps(anthropic_payload(request)))
+
+    def test_anthropic_prompt_cache_breakpoints_skip_trailing_turn_note(self):
+        request = self.request("anthropic", "anthropic-messages")
+        request.messages.append(UserMessage("[turn 2/8] Harness progress note, not a new request. 6 turns remain.", 7))
+        payload = anthropic_payload(request)
+        self.assertEqual(payload["system"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(payload["tools"][-1]["cache_control"], {"type": "ephemeral"})
+        last_user_blocks = payload["messages"][-1]["content"]
+        # Last block is the transient turn note (no cache_control); breakpoint sits on the tool_result before it.
+        self.assertNotIn("cache_control", last_user_blocks[-1])
+        self.assertEqual(last_user_blocks[-2]["cache_control"], {"type": "ephemeral"})
+
+    def test_openai_payload_sets_prompt_cache_key_only_for_openai_provider(self):
+        from uuid import uuid4
+        from chagent.models.openai_chat import OpenAIChatClient
+        session_id = uuid4()
+        openai_settings = ModelSettings("openai", "gpt-5", "https://api.openai.com/v1", "k", api="openai-chat")
+        req = ModelRequest(openai_settings.model(), [UserMessage("hi", 1)], session_id=session_id)
+        self.assertEqual(OpenAIChatClient(openai_settings).payload(req)["prompt_cache_key"], f"chagent:{session_id}")
+        deepseek_settings = ModelSettings("deepseek", "deepseek-chat", "https://api.deepseek.com/v1", "k", api="openai-chat")
+        req_ds = ModelRequest(deepseek_settings.model(), [UserMessage("hi", 1)], session_id=session_id)
+        self.assertNotIn("prompt_cache_key", OpenAIChatClient(deepseek_settings).payload(req_ds))

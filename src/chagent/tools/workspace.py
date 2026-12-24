@@ -38,10 +38,11 @@ class WorkspaceFS:
             raise RuntimeError("Workspace file tools currently require POSIX directory descriptors")
         self.logical_root = root.expanduser().absolute()
         self.root = validate_workspace(self.logical_root)
-        self.identity = (self.root.stat().st_dev, self.root.stat().st_ino)
+        info = self.root.stat()
+        self.identity = (info.st_dev, info.st_ino)
         if expected_identity is not None and self.identity != expected_identity:
             raise PermissionError("Workspace directory was replaced")
-        if not self.root.is_dir():
+        if not stat.S_ISDIR(info.st_mode):
             raise NotADirectoryError("Workspace must be a directory")
 
     def parts(self, path: str) -> tuple[str, ...]:

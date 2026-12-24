@@ -116,6 +116,7 @@ class MemoryService:
             selected, messages = [], built.request.messages
             budget = min(self.policy.max_tokens, built.snapshot.input_budget // 10)
             additive = getattr(self.counter, "additive", False)
+            accepted = None
             for candidate in candidates:
                 if len(selected) >= self.policy.max_items:
                     break
@@ -129,18 +130,21 @@ class MemoryService:
                          else self.counter.count([messages[0], reference, *messages[1:]]))
                 if total <= built.snapshot.input_budget:
                     selected.append(candidate)
-            if not selected:
-                return BuiltContext(built.request, replace(built.snapshot, memory_omitted=len(candidates)))
-            reference = self.reference(selected)
-            reference_cost = self.counter.count([reference])
-            estimate = (built.snapshot.token_estimate + reference_cost if additive
-                        else self.counter.count([messages[0], reference, *messages[1:]]))
+                    # Later candidates can fail either budget. Keep the exact
+                    # reference and both costs that passed the last check.
+                    accepted = reference, reference_cost, total
+            if accepted is None:
+                return replace(built, snapshot=replace(built.snapshot, memory_omitted=len(candidates)))
+            reference, reference_cost, estimate = accepted
             refs = [{"id": str(item.id), "revision": item.revision, "key": item.key, "scope": item.scope} for item in selected]
             snapshot = replace(built.snapshot, message_count=built.snapshot.message_count + 1, token_estimate=estimate,
                                projected_token_estimate=built.snapshot.projected_token_estimate + estimate - built.snapshot.token_estimate,
                                memory_references=refs, memory_token_estimate=reference_cost,
                                memory_omitted=len(candidates) - len(selected))
-            return BuiltContext(replace(built.request, messages=[messages[0], reference, *messages[1:]]), snapshot)
+            return BuiltContext(
+                replace(built.request, messages=[messages[0], reference, *messages[1:]]), snapshot,
+                priced_by=self.counter if additive and built.priced_by is self.counter else None,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as error:

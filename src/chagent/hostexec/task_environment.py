@@ -179,9 +179,9 @@ class TaskSandbox(Sandbox):
                  '/app/.venv/bin/python', '-I', '-c', Path(command_worker.__file__).read_text(),
                  'run', control, str(timeout_seconds), *argv], record)
 
-    async def finish_invocation(self, record):
+    async def finish_invocation(self, record, *, clean_exit: bool = False):
         try:
-            await super().finish_invocation(record)
+            await super().finish_invocation(record, clean_exit=clean_exit)
         finally:
             self.task.state['invocation'] = record
             self.task.save()

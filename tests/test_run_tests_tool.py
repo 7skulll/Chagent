@@ -112,6 +112,34 @@ class RunTestsToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(filtered.is_error, filtered.content[0].text)
         self.assertEqual(filtered.details["counts"], {"passed": 1, "failed": 0, "errors": 0})
 
+    async def test_empty_selection_is_not_verification(self):
+        result = await self.call(selection="no_matching_test")
+        # Python versions differ on whether empty discovery exits with 5.
+        code = result.details["exit_code"]
+        self.assertIn(code, (0, 5))
+        self.assertEqual(result.is_error, code != 0)
+        self.assertEqual(result.details["counts"]["passed"], 0)
+        self.assertNotIn("Result: passed", result.content[0].text)
+
+    async def test_final_summary_survives_oversized_output(self):
+        (self.workspace / "tests" / "test_noisy.py").write_text(
+            "import unittest, sys\nclass Noisy(unittest.TestCase):\n"
+            "    def test_output(self): print('x' * 300000, file=sys.stderr)\n")
+        result = await self.call(suite="unittest")
+        self.assertEqual(result.details["counts"]["passed"], 2)
+        self.assertIn("output omitted", result.details["output"])
+        self.assertLessEqual(len(result.details["output"].encode()), 262144)
+
+    async def test_all_skipped_is_not_verification(self):
+        (self.workspace / "tests" / "test_pricing.py").write_text(
+            "import unittest\nclass Skips(unittest.TestCase):\n"
+            "    @unittest.skip('missing service')\n    def test_service(self): pass\n")
+        result = await self.call(suite="unittest")
+        self.assertFalse(result.is_error)
+        self.assertEqual(result.details["counts"]["passed"], 0)
+        self.assertEqual(result.details["counts"]["skipped"], 1)
+        self.assertIn("Result: inconclusive", result.content[0].text)
+
     async def test_host_execution_is_required(self):
         executor = ToolExecutor(create_builtin_registry(mode="code", allow_host_commands=True))
         result = await executor.execute(ToolCall("test-call", "run_tests", {}), context=self.context)
@@ -152,6 +180,13 @@ class RunTestsToolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SummaryParsingTests(unittest.TestCase):
+    def test_final_summary_excludes_skips_and_expected_failures(self):
+        counts, _ = summarize_unittest(
+            "Ran 99 tests in 0s\n\nOK\nRan 5 tests in 1s\n\nOK (skipped=2, expected failures=1)\n")
+        self.assertEqual(counts, {"passed": 2, "failed": 0, "errors": 0, "skipped": 2, "expected_failures": 1})
+        counts, _ = summarize_pytest("debug: 99 passed\n2 passed, 3 skipped in 1.0s\n")
+        self.assertEqual(counts, {"passed": 2, "failed": 0, "errors": 0, "skipped": 3})
+
     def test_pytest_summary(self):
         output = (
             "tests/test_x.py .F\n"

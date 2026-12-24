@@ -53,14 +53,22 @@ class GrepTool(FileTool):
 
     def handle(self, filesystem: WorkspaceFS, params: JsonObject) -> AgentToolResult:
         pattern = params["pattern"]
+        case_sensitive = params.get("case_sensitive", True)
+        flags = 0 if case_sensitive else re.IGNORECASE
         try:
-            regex = re.compile(pattern, 0 if params.get("case_sensitive", True) else re.IGNORECASE)
+            regex = re.compile(pattern, flags)
         except re.error as error:
             raise ValueError(f"Invalid regular expression: {error}") from None
         include = params.get("include")
         limit = params.get("max_results", 200)
         root = filesystem.root
         target, is_file = self._target(filesystem, params.get("path", "."))
+        # Fast pre-filters skip non-matching files without UTF-8 decode or
+        # per-line splitting, while keeping exact line-by-line semantics on hits.
+        literal_bytes = (pattern.encode("utf-8")
+                         if case_sensitive and re.escape(pattern) == pattern else None)
+        prefilter_regex = (re.compile(pattern, flags | re.MULTILINE)
+                           if literal_bytes is None and "$" not in pattern else None)
         rows: list[tuple[str, int, str]] = []
         scanned = 0
         truncated = False
@@ -71,7 +79,12 @@ class GrepTool(FileTool):
                 break
             if data is None or len(data) > MAX_FILE_BYTES or b"\0" in data[:4096]:
                 continue
-            for number, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+            if literal_bytes is not None and literal_bytes not in data:
+                continue
+            text = data.decode("utf-8", errors="replace")
+            if prefilter_regex is not None and prefilter_regex.search(text) is None:
+                continue
+            for number, line in enumerate(text.splitlines(), 1):
                 if regex.search(line):
                     rows.append((relative, number, line.strip()[:MAX_LINE_CHARS]))
                     # One extra match proves truncation; an exact hit at the limit

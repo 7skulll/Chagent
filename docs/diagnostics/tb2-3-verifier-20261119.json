@@ -1,0 +1,129 @@
+{
+  "date": "2026-11-19",
+  "batch": "TB2.3",
+  "status": "incomplete",
+  "local_artifacts": "eval/results/tb23-verifier-20261119",
+  "execution_branch": "codex/tb2-3-verifier",
+  "checkout": {
+    "commit": "328b6487cd246502d8f95f870db55ce0176dbddc",
+    "dirty": false,
+    "patch_sha256": null
+  },
+  "task": "music-harmony",
+  "published_task_digest": "sha256:b77713c760d519822ee4f0da9e555c9e124241c2544d0e759a11b52eb7d26c24",
+  "protocol": {
+    "budget": {
+      "max_tool_calls": 8,
+      "max_turns": 6,
+      "total_cost_usd": 0.04,
+      "wall_seconds": 180
+    },
+    "max_request_usd": 0.006144,
+    "model_settings": {
+      "api": "openai-chat",
+      "base_url": "https://api.deepseek.com",
+      "context_window": 16384,
+      "max_tokens": 1024,
+      "model_id": "deepseek-flash",
+      "provider": "deepseek",
+      "request_timeout": 35,
+      "retry_attempts": 0,
+      "run_timeout": 180,
+      "thinking": false
+    },
+    "pricing": {
+      "cache_hit_usd_per_mtok": 0.006,
+      "input_usd_per_mtok": 0.3,
+      "listed_version": "DeepSeek-V4.1-Flash-1017",
+      "output_usd_per_mtok": 1.2,
+      "source": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "verified_at": "2026-11-19"
+    },
+    "revision": "tb23-budget-handoff-v2"
+  },
+  "plan_sha256": "5b6aad4705e49645c5c435c7e3dadf2e2e4af1a2168459ab13cae9f2dba8f884",
+  "binding": {
+    "harbor_trial_id": "235b0a04-89e8-4bd2-941f-70116592a96b",
+    "profile": "chagent-terminal-v1",
+    "run_id": "9881a0e4-7629-488c-9210-057eb5f85fc8",
+    "session_id": "4086067c-ee80-4e5c-81e2-b4c867c66f8d",
+    "slot_id": "0accd9f4-a358-4f33-b617-ed71c044b8ac"
+  },
+  "candidate": {
+    "budget_handoff": false,
+    "budget_violation": null,
+    "candidate_cost": {
+      "source": "estimated upper bound from preregistered rates, including cached input",
+      "usd": 0.0104034
+    },
+    "end_reason": "model_stop",
+    "execution": {
+      "adapter_released": true,
+      "cleanup": "harbor_unverified",
+      "command_outcome_unknown": true,
+      "harbor_trial_id": "235b0a04-89e8-4bd2-941f-70116592a96b",
+      "interruption": {
+        "main_stop": "returned",
+        "reason": "timeout_or_backend_error"
+      },
+      "run_id": "9881a0e4-7629-488c-9210-057eb5f85fc8",
+      "task_id": "235b0a04-89e8-4bd2-941f-70116592a96b",
+      "tool_profile": "chagent-terminal-v1"
+    },
+    "known_cost_usd": 0.0104034,
+    "model_calls": 6,
+    "tool_calls": 8,
+    "usage": {
+      "cache_read": 21760,
+      "cache_write": 0,
+      "input": 7974,
+      "output": 1236,
+      "reasoning": 0,
+      "total_tokens": 30970
+    },
+    "usage_calls": 6,
+    "verified_preambles": 6
+  },
+  "tool_ledger_statuses": [
+    "failed",
+    "completed",
+    "failed",
+    "completed",
+    "completed",
+    "unknown",
+    "failed",
+    "failed"
+  ],
+  "db_usage_totals": {
+    "input": 7974,
+    "cache_read": 21760,
+    "output": 1236,
+    "total_tokens": 30970
+  },
+  "official_verifier": null,
+  "harbor_exception_type": "RuntimeError",
+  "harbor_exception_message": "Chagent candidate did not complete its controlled run",
+  "interrupted_exec": {
+    "exec_id": "bddaa006b2a8a1f6081ed994071e32f9cace2eb6c9fe48d513238298df38fd00",
+    "seconds_exec_start_to_first_kill": 15.012,
+    "exit_code": 137,
+    "default_timeout_seconds": 15
+  },
+  "destroyed_resources": {
+    "ced107d3309fe429f6dd2049e814b45470f1f8a7907390f812001ce79891a473": "container",
+    "f34176c9e963ac301d813e1f05f25c92d4cd9f3c1a93fa5ff9c5c742bbc1c1fe": "network"
+  },
+  "raw_file_sha256": {
+    "plan.json": "3ec2956acc843e9254c269b876dea0648e172ce1461f0ba93909802eadba73f3",
+    "claim.json": "9e1a586e83ee5f1949aba573daced917683aa30e36e1388a7046d686c15cd205",
+    "run-binding.json": "214f910978b746ae93c15eb7c0f2c297074493959d7c64ce53b43c813d9a421d",
+    "harbor-binding.json": "838e31809ef732cb522f69f06174d3dd72e03c167a8077cb2c9504236a9b4be9",
+    "candidate.json": "85f84d1d7464984845f4622ba712f4de54362b51bd6e6925abf8bc426436a8ff",
+    "db-evidence.json": "69d99724b79c798246c82a8290208a978551d267562c09a8729dbdf3a40dfcf7",
+    "docker-events.ndjson": "b6cae60d4b2ee86afb52810d2ef6fa062118e6ebdf5edaaca09a8be576f02bf1",
+    "cleanup-evidence.json": "707c1fb6b5a2d2d5f0900927daf3c60b7f34ff3886c49c72f326d5f703cd2988",
+    "tb23-evidence.json": "ebbb05287d56b60c68a440d4f1f8b1d8b3a3469f138325a12e157f1b9e7b29a3",
+    "result.json": "b4a6207354be049f2c77d3c2d3c45a7086d09da94e2a3636eb9d6904f9424a9e",
+    "harbor/tb2/music-harmony__ngERygc/result.json": "31ce81387cebab8cbf8cd5261750acc7e7f836cc22abc01d64f48f152f31a2bd"
+  }
+}

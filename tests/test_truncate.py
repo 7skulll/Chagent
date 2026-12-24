@@ -1,6 +1,7 @@
 """One tool result may not decide a whole turn's survival."""
 
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from chagent.context.projection import ProjectionCache
@@ -50,6 +51,19 @@ class TruncateMiddleTests(unittest.TestCase):
         kept, omitted = truncate_middle(text, 300)
         self.assertGreater(omitted, 0)
         self.assertLessEqual(estimate_tokens(kept), 300)
+
+    def test_huge_middle_does_not_expand_token_counting_work(self):
+        # With identical ASCII ends the largest possible excerpt must fit,
+        # even when the discarded middle would require a Unicode scan.
+        limit = 200
+        for middle in ("x", "中"):
+            text = "a" * 2000 + middle * 100_000 + "b" * 2000
+            with patch("chagent.context.truncate.estimate_tokens", wraps=estimate_tokens) as count:
+                kept, omitted = truncate_middle(text, limit)
+            self.assertTrue(all(len(call.args[0]) <= 4 * limit for call in count.call_args_list))
+            size = 2 * (limit - estimate_tokens(MARKER.format(omitted=len(text))))
+            self.assertEqual(omitted, len(text) - 2 * size)
+            self.assertEqual(kept, "a" * size + MARKER.format(omitted=omitted) + "b" * size)
 
     def test_a_limit_below_the_marker_still_returns_something(self):
         kept, omitted = truncate_middle(numbered_lines(50), 1)

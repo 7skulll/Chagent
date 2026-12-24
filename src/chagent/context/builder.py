@@ -1,11 +1,12 @@
 """Budgeted selection of complete turns, without changing persisted history."""
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field, fields
 import json
 from typing import Protocol
 
-from chagent.context.projection import ProjectionCache
+from chagent.context.projection import ProjectionCache, copy_projected
+from chagent.context.selection import ContextBudgetError, ContextIntegrityError, Selection, select_turns
 from chagent.context.tokens import HeuristicTokenCounter, TokenCounter
 from chagent.domain.context import ContextPolicy, ContextSelection, ContextSnapshot, ObservedUsage
 from chagent.domain.messages import AssistantMessage, Message, SystemMessage, ToolCall, ToolResultMessage, UserMessage
@@ -18,32 +19,13 @@ from chagent.models.base import Model, ModelRequest
 from uuid import UUID
 
 
-class ContextBudgetError(ValueError):
-    def __init__(self, message: str, *, required_tokens: int | None = None, input_budget: int | None = None):
-        self.required_tokens = required_tokens
-        self.input_budget = input_budget
-        super().__init__(message)
-
-
-class ContextIntegrityError(ValueError):
-    pass
-
-
 @dataclass(slots=True)
 class BuiltContext:
     request: ModelRequest
     snapshot: ContextSnapshot
-
-
-@dataclass(slots=True)
-class _Selection:
-    """The outcome of turn selection, before it becomes an inspectable snapshot."""
-
-    selected: set[UUID]
-    reasons: dict[UUID, str]
-    exclusion: str
-    required_cost: int
-    projected_cost: int
+    # Only this additive counter may reuse the snapshot for a trailing note.
+    # Custom builders and transformations default to a full recount.
+    priced_by: TokenCounter | None = field(default=None, repr=False, compare=False, kw_only=True)
 
 
 class ContextBuilder(Protocol):
@@ -80,12 +62,10 @@ TOOLS_SECTION = (
 # a small context window is exactly where that cost is not affordable.
 MODE_SECTIONS = {
     "unified": (
-        "This session can read and edit workspace files, execute commands, run tests, and manage "
-        "long-running processes. Use process(action=write) for bounded stdin or EOF to a process "
-        "started with yield_time_ms; in the host-controller build, native processes started by "
-        "host_exec answer to host_process, and each write needs its own page approval. The Boundary "
-        "section states where commands run and whether network is available. Use the tools when "
-        "the task requires them and report actual results."
+        "For multi-step work, plan dependencies and success checks. Use tools within scope. "
+        "Act, verify the outcome, and revise on evidence. Report gaps. Turn advice never overrides user constraints. "
+        "Respect Boundary for execution and network. For yield_time_ms use process(action=write) "
+        "for bounded stdin or EOF. Native host_exec uses host_process with page approval per write."
     ),
     "work": (
         "This session is work mode: it reads documents and edits workspace files, but host "
@@ -173,17 +153,24 @@ class BasicContextBuilder:
         output, budget = self._limits(model)
         system = self._system_message(tools, task_state, recovery, environment, mode, other_modes, deferred)
         visible = self._project(history, cache)
-        groups, pinned = self._turns(history, summary)
-        required = self._required(groups, history, current_run_id)
-        selection = self._select(
-            system=system, summary=summary, history=history, visible=visible, groups=groups,
-            pinned=pinned, required=required, budget=budget, allow_over_budget=allow_over_budget,
-            scale=scale,
+        prefix_cost = None
+        if getattr(self.counter, "additive", False):
+            prefix = [system] if summary is None else [system, self.summary_message(summary.content)]
+            prefix_cost = self.counter.count(prefix)
+
+        def count_exact(identities: set[UUID]) -> int:
+            return self.counter.count(self._render(deepcopy(system), summary, history, visible, identities))
+
+        selection = select_turns(
+            history, visible, current_run_id=current_run_id, has_summary=summary is not None,
+            limit=self.policy.max_history_messages, budget=budget, allow_over_budget=allow_over_budget,
+            scale=scale, prefix_cost=prefix_cost, count_exact=count_exact,
         )
         messages = self._render(system, summary, history, visible, selection.selected)
         coarse, estimate, source, tail = self._estimate(history, visible, selection, messages,
                                                        observed, summary, scale)
         return BuiltContext(
+            priced_by=self.counter if prefix_cost is not None else None,
             request=ModelRequest(model=model, messages=messages, max_tokens=output),
             snapshot=self._snapshot(
                 original=original, history=history, summary=summary, task_state=task_state,
@@ -272,8 +259,9 @@ class BasicContextBuilder:
     def _state_section(task_state: TaskState | None, recovery: RecoveryNote | None) -> str:
         state_parts: list[str] = []
         if task_state is not None:
-            state = asdict(task_state)
-            state.pop("revision")
+            # TaskState contains strings and lists of strings. JSON consumes
+            # these synchronously without retaining or mutating the lists.
+            state = {f.name: getattr(task_state, f.name) for f in fields(task_state) if f.name != "revision"}
             if any(state.values()):
                 state_parts.append(
                     "User-maintained task state (current user input takes precedence):\n"
@@ -292,117 +280,18 @@ class BasicContextBuilder:
             max_tool_result_tokens=self.policy.max_tool_result_tokens)
         return {item.id: projections.project(item, self.counter) for item in history}
 
-    def _turns(
-        self, history: list[StoredMessage], summary: SessionSummary | None,
-    ) -> tuple[list[list[StoredMessage]], set[UUID]]:
-        """Group history into user turns and pin the system messages."""
-        groups: list[list[StoredMessage]] = []
-        pinned: set[UUID] = set()
-        for item in history:
-            if isinstance(item.message, SystemMessage):
-                pinned.add(item.id)
-                continue
-            if isinstance(item.message, UserMessage):
-                groups.append([])
-            if not groups:
-                if summary is None:
-                    raise ContextIntegrityError("History must begin with user input or system instructions")
-                groups.append([])
-            groups[-1].append(item)
-        if not groups:
-            raise ContextIntegrityError("Context requires user input")
-        return groups, pinned
-
-    @staticmethod
-    def _required(
-        groups: list[list[StoredMessage]], history: list[StoredMessage], current_run_id: UUID | None,
-    ) -> set[UUID]:
-        """The newest turn, plus every turn this run touches, is never dropped."""
-        required = {item.id for item in groups[-1]}
-        if current_run_id is None:
-            return required
-        current = {item.id for item in history if item.run_id == current_run_id}
-        if not current:
-            # A regeneration writes no message of its own: it re-asks the
-            # question already in the transcript. The turn that must survive
-            # compaction is therefore the last one, not an empty set.
-            current = {item.id for item in groups[-1]}
-        # Preserve whole user turns, even if their messages span IDs supplied by a caller.
-        for group in groups:
-            if any(item.id in current for item in group):
-                required.update(item.id for item in group)
-        return required
-
-    def _select(
-        self, *, system: SystemMessage, summary: SessionSummary | None, history: list[StoredMessage],
-        visible: dict, groups: list[list[StoredMessage]], pinned: set[UUID], required: set[UUID],
-        budget: int, allow_over_budget: bool, scale: float = 1.0,
-    ) -> _Selection:
-        """Keep the pinned prefix and current turn, then whole turns while they fit."""
-        selected = pinned | required
-        reasons = {identity: "system_instruction" for identity in pinned}
-        reasons.update({identity: "current_turn" for identity in required})
-
-        def render(identities: set[UUID]) -> list[Message]:
-            return self._render(system, summary, history, visible, identities)
-
-        # Counters that promise additivity let us select turns from cumulative
-        # per-message costs; every other counter keeps exact re-rendering.
-        additive = getattr(self.counter, "additive", False)
-        fixed_cost = (self.counter.count([system] + ([] if summary is None
-                                                    else [self.summary_message(summary.content)]))
-                      if additive else 0)
-        required_cost = self._cost(selected, render, additive, fixed_cost, visible, scale)
-        if required_cost > budget and not allow_over_budget:
-            raise ContextBudgetError(
-                f"Required context estimate {required_cost} exceeds input budget {budget}; "
-                "current input, task constraints and tool results were not truncated",
-                required_tokens=required_cost, input_budget=budget,
-            )
-        exclusion = "history_limit"
-        for group in reversed(groups):
-            identities = {item.id for item in group}
-            if identities <= selected:
-                continue
-            trial = selected | identities
-            if len(trial) > self.policy.max_history_messages:
-                exclusion = "history_limit"
-                break
-            trial_cost = self._cost(trial, render, additive, fixed_cost, visible, scale)
-            if trial_cost > budget:
-                exclusion = "token_budget"
-                break
-            selected = trial
-            reasons.update({identity: "recent_complete_turn" for identity in identities})
-        return _Selection(
-            selected=selected, reasons=reasons, exclusion=exclusion, required_cost=required_cost,
-            projected_cost=self._cost(set(visible), render, additive, fixed_cost, visible, scale),
-        )
-
-    def _cost(self, identities: set[UUID], render, additive: bool, fixed_cost: int, visible: dict,
-              scale: float = 1.0) -> int:
-        """Cost in the units the budget is expressed in.
-
-        ``scale`` is the provider's measured correction for this content, so a
-        selection made from estimated costs and a final check made from the
-        provider's own number agree on what fits. It is monotone, so it cannot
-        change the order in which turns are considered.
-        """
-        raw = (fixed_cost + sum(visible[identity].cost for identity in identities) if additive
-               else self.counter.count(render(identities)))
-        return raw if scale == 1.0 else round(raw * scale)
-
     def _render(
         self, system: SystemMessage, summary: SessionSummary | None, history: list[StoredMessage],
         visible: dict, identities: set[UUID],
     ) -> list[Message]:
         reference = [] if summary is None else [self.summary_message(summary.content)]
-        # Copies, so a mutated request can never corrupt the projection cache.
-        return [deepcopy(system), *reference,
-                *(deepcopy(visible[item.id].message) for item in history if item.id in identities)]
+        # The caller owns a fresh system message with private tool schemas.
+        # Only cached projections are shared across builds and need copies.
+        return [system, *reference,
+                *(copy_projected(visible[item.id].message) for item in history if item.id in identities)]
 
     def _estimate(
-        self, history: list[StoredMessage], visible: dict, selection: _Selection,
+        self, history: list[StoredMessage], visible: dict, selection: Selection,
         messages: list[Message], observed: ObservedUsage | None, summary: SessionSummary | None,
         scale: float = 1.0,
     ) -> tuple[int, int, str, int | None]:
@@ -421,7 +310,7 @@ class BasicContextBuilder:
         ``coarse``: no anchor at all (first request of a run, or a summary now
         covers it). The heuristic alone, as before.
         """
-        coarse = self.counter.count(messages)
+        coarse = selection.coarse_cost if selection.coarse_cost is not None else self.counter.count(messages)
         if observed is None:
             return coarse, coarse, "coarse", None
         if summary is not None and observed.after_sequence < summary.covered_through_sequence:
@@ -436,12 +325,12 @@ class BasicContextBuilder:
         if getattr(self.counter, "additive", False):
             tail = sum(visible[identity].cost for identity in tail_ids)
         else:
-            tail = self.counter.count([deepcopy(visible[identity].message) for identity in tail_ids])
+            tail = self.counter.count([copy_projected(visible[identity].message) for identity in tail_ids])
         return coarse, observed.prompt_tokens + tail, "observed", tail
 
     def _snapshot(
         self, *, original: list[StoredMessage], history: list[StoredMessage], summary: SessionSummary | None,
-        task_state: TaskState | None, recovery: RecoveryNote | None, selection: _Selection,
+        task_state: TaskState | None, recovery: RecoveryNote | None, selection: Selection,
         messages: list[Message], output: int, budget: int, estimate: int, source: str,
         tail: int | None, observed: ObservedUsage | None, visible: dict, coarse: int,
     ) -> ContextSnapshot:
@@ -473,7 +362,7 @@ class BasicContextBuilder:
 
     @staticmethod
     def _selections(
-        original: list[StoredMessage], selection: _Selection, summary: SessionSummary | None,
+        original: list[StoredMessage], selection: Selection, summary: SessionSummary | None,
     ) -> list[ContextSelection]:
         """One row per original message: kept, summarized, or excluded and why."""
         rows = []

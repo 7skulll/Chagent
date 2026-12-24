@@ -92,7 +92,7 @@ class FileTool(AgentTool):
         # model retries a change that is already on disk and draws a second
         # approval for it.
         try:
-            await self._annotate_outputs(result, filesystem, params)
+            await self._annotate_outputs(result, filesystem, params, context)
         except Exception as error:
             details = result.details if isinstance(result.details, dict) else {}
             details["bookkeeping_error"] = type(error).__name__
@@ -100,29 +100,32 @@ class FileTool(AgentTool):
         return result
 
     async def _annotate_outputs(self, result: AgentToolResult, filesystem: WorkspaceFS,
-                                params: JsonObject) -> None:
+                                params: JsonObject, context: ToolContext | None = None) -> None:
         """Record the write and attach download links for the files it produced."""
         database = getattr(self, "database", None)
         if database is None or (self.read_only and self.name != "read_file"):
             return
         from chagent.outputs import OutputService
-        async with database.connection() as connection:
-            cursor = await connection.execute("SELECT id FROM workspaces WHERE root_path=%s", (str(filesystem.root),))
-            row = await cursor.fetchone()
-        if not row:
-            return
+        workspace_id = context.workspace_id if context is not None else None
+        if workspace_id is None:
+            async with database.connection() as connection:
+                cursor = await connection.execute("SELECT id FROM workspaces WHERE root_path=%s", (str(filesystem.root),))
+                row = await cursor.fetchone()
+            if not row:
+                return
+            workspace_id = row['id']
         details = result.details if isinstance(result.details, dict) else {}
         paths = [item["path"] for item in details.get("files", [])] or [params.get("path", "")]
         links = []
         for path in paths:
             relative = '/'.join(filesystem.parts(path))
             if not self.read_only:
-                await OutputService(database).record(row['id'], 'agent', self.name, relative)
+                await OutputService(database).record(workspace_id, 'agent', self.name, relative)
             try:
                 with filesystem.parent(path) as (parent, name):
                     info = filesystem.object_info(parent, name)
                 if stat.S_ISREG(info.st_mode):
-                    links.append({'workspace_id': str(row['id']), 'path': relative, 'name': name,
+                    links.append({'workspace_id': str(workspace_id), 'path': relative, 'name': name,
                                   'status': 'committed', 'size': info.st_size})
             except OSError:
                 pass  # Deleted/moved files have no current download link.

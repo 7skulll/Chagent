@@ -7,15 +7,34 @@ by the persisted message identity, which never changes for a given row.
 """
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID
 
 from chagent.context.tokens import TokenCounter
 from chagent.context.truncate import truncate_middle
 from chagent.domain.artifacts import artifact_text
 from chagent.domain.context import DEFAULT_MAX_TOOL_RESULT_TOKENS
-from chagent.domain.messages import AssistantMessage, ImageContent, Message, TextContent, ToolResultMessage
+from chagent.domain.messages import AssistantMessage, ImageContent, Message, TextContent, ToolCall, ToolResultMessage, UserMessage
 from chagent.domain.runs import StoredMessage
+
+
+def _copy_block(block):
+    # Strings and signatures are immutable. Arguments can contain arbitrary
+    # nested JSON, and must never alias the transcript or a previous request.
+    if type(block) is ToolCall:
+        return replace(block, arguments=deepcopy(block.arguments))
+    if type(block) in (TextContent, ImageContent):
+        return replace(block)
+    return deepcopy(block)
+
+
+def copy_projected(message: Message) -> Message:
+    """Copy a model-visible message after removing host-only fields."""
+    if type(message) is UserMessage and isinstance(message.content, str):
+        return UserMessage(message.content, message.timestamp)
+    if type(message) in (AssistantMessage, ToolResultMessage):
+        return replace(message, content=[_copy_block(block) for block in message.content])
+    return deepcopy(message)
 
 
 PROJECTION_VERSION = 2
@@ -36,6 +55,7 @@ class Projection:
     counter: str
     omitted_chars: int = 0
     version: int = PROJECTION_VERSION
+    additive: bool = True
 
 
 class ProjectionCache:
@@ -60,13 +80,15 @@ class ProjectionCache:
 
     def project(self, item: StoredMessage, counter: TokenCounter) -> Projection:
         cached = self._items.get(item.id)
-        if cached is not None and cached.counter == counter.name and cached.version == PROJECTION_VERSION:
+        additive = getattr(counter, "additive", False)
+        if (cached is not None and cached.counter == counter.name
+                and cached.additive == additive and cached.version == PROJECTION_VERSION):
             return cached
         message, omitted = self._visible(item.message)
         # Only additive counters consume a per-message cost; counting for the
         # others would serialize every message for a number nobody reads.
-        cost = counter.count([message]) if getattr(counter, "additive", False) else 0
-        projection = Projection(message, cost, counter.name, omitted)
+        cost = counter.count([message]) if additive else 0
+        projection = Projection(message, cost, counter.name, omitted, additive=additive)
         if len(self._items) >= self.limit:
             self._items.clear()
         self._items[item.id] = projection
@@ -74,24 +96,21 @@ class ProjectionCache:
 
     def _visible(self, message: Message) -> tuple[Message, int]:
         """Copy with host-only fields removed; large text stays artifact-backed."""
-        visible = deepcopy(message)
-        omitted = 0
-        if isinstance(visible, ToolResultMessage):
-            if visible.artifact is not None:
-                # The reference already carries a bounded excerpt; nothing to cap.
-                visible.content = [TextContent(artifact_text(visible.artifact)),
-                                   *(block for block in visible.content if isinstance(block, ImageContent))]
-                visible.artifact = None
+        if isinstance(message, ToolResultMessage):
+            # Discard UI metadata before copying. Only model-visible blocks
+            # survive, even for a result with a large private output payload.
+            if message.artifact is not None:
+                content = [TextContent(artifact_text(message.artifact)),
+                           *(block for block in message.content if isinstance(block, ImageContent))]
+                omitted = 0
             else:
-                visible.content, omitted = self._capped(visible.content)
-            # Host/UI metadata must not silently become model context.
-            visible.details = None
-            visible.usage = None
-            visible.duration_ms = None
-        if isinstance(visible, AssistantMessage):
-            visible.usage = None
-            visible.duration_ms = None
-        return visible, omitted
+                content, omitted = self._capped(message.content)
+            return replace(message, content=[_copy_block(block) for block in content],
+                           details=None, usage=None, duration_ms=None, artifact=None), omitted
+        if isinstance(message, AssistantMessage):
+            return replace(message, content=[_copy_block(block) for block in message.content],
+                           usage=None, duration_ms=None), 0
+        return copy_projected(message), 0
 
     def _capped(self, content) -> tuple[list, int]:
         """Cap the whole result's text, keeping image blocks as they are."""

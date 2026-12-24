@@ -124,8 +124,11 @@ class ContextManager:
                                speculation.identity, run_id)
 
     def _cache(self, run_id: UUID) -> ProjectionCache:
-        return self._projections.setdefault(
-            run_id, ProjectionCache(max_tool_result_tokens=self.builder.policy.max_tool_result_tokens))
+        cache = self._projections.get(run_id)
+        if cache is None:
+            cache = ProjectionCache(max_tool_result_tokens=self.builder.policy.max_tool_result_tokens)
+            self._projections[run_id] = cache
+        return cache
 
     # -- after the answer is already visible ---------------------------------
 

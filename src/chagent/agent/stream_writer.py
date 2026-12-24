@@ -32,8 +32,11 @@ class TextStreamWriter:
             part = text[offset:offset + step]
             size = len(part.encode("utf-8"))
             async with self._condition:
-                await self._condition.wait_for(lambda: self._error is not None or self._closing
-                                                or self._buffered + size <= self.capacity_bytes)
+                # Most deltas fit immediately. Only suspend a producer when
+                # pending and in-flight bytes together exhaust the capacity.
+                while (self._buffered + size > self.capacity_bytes
+                       and self._error is None and not self._closing):
+                    await self._condition.wait()
                 self._check()
                 if self._closing:
                     raise RuntimeError("Text writer is closing")

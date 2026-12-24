@@ -105,8 +105,16 @@ def _count(text: str, word: str) -> int:
 
 
 def summarize_pytest(output: str) -> tuple[dict, list[dict]]:
-    counts = {"passed": _count(output, "passed"), "failed": _count(output, "failed"),
-              "errors": _count(output, "error") + _count(output, "errors")}
+    # A failure traceback can include earlier output such as "99 passed".
+    # Only the runner's summary carries a duration and final totals.
+    summary = ""
+    for match in re.finditer(r"^=*[ ]*(\d+ [^\n]*?) in [0-9.]+s\b", output, re.M):
+        summary = match.group(1)
+    counts = {"passed": _count(summary, "passed"), "failed": _count(summary, "failed"),
+              "errors": _count(summary, "error") + _count(summary, "errors")}
+    for name in ("skipped", "xfailed", "xpassed", "deselected"):
+        if value := _count(summary, name):
+            counts[name] = value
     failures = []
     for pattern in (r"^FAILED (\S+)(?: - (.*))?$", r"^ERROR (\S+)(?: - (.*))?$"):
         for match in re.finditer(pattern, output, re.M):
@@ -116,15 +124,14 @@ def summarize_pytest(output: str) -> tuple[dict, list[dict]]:
 
 
 def summarize_unittest(output: str) -> tuple[dict, list[dict]]:
-    ran = re.search(r"^Ran (\d+) tests?", output, re.M)
-    total = int(ran.group(1)) if ran else 0
-    failures = errors = 0
-    summary = re.search(r"^FAILED \((.*)\)$", output, re.M)
-    if summary:
-        failure_match = re.search(r"failures=(\d+)", summary.group(1))
-        error_match = re.search(r"errors=(\d+)", summary.group(1))
-        failures = int(failure_match.group(1)) if failure_match else 0
-        errors = int(error_match.group(1)) if error_match else 0
+    total, summary = 0, ""
+    for match in re.finditer(r"^Ran (\d+) tests?[^\n]*\n\s*(?:FAILED|OK)\b(?: \(([^\n]*)\))?", output, re.M):
+        total, summary = int(match.group(1)), match.group(2) or ""
+    counts = {"passed": 0, "failed": 0, "errors": 0}
+    for name, value in re.findall(r"(unexpected successes|expected failures|failures|errors|skipped)=(\d+)", summary):
+        key = "failed" if name == "failures" else name.replace(" ", "_")
+        counts[key] = int(value)
+    counts["passed"] = max(0, total - sum(counts.values()))
     found = []
     for match in re.finditer(r"^(FAIL|ERROR): (\S+) \((.*?)\)\n(.*?)(?=\n(?:FAIL|ERROR): |\n-{20,}|\Z)",
                              output, re.M | re.S):
@@ -133,7 +140,7 @@ def summarize_unittest(output: str) -> tuple[dict, list[dict]]:
         # 3.11+ already reports the full id inside the parentheses.
         label = location if location.endswith(f".{name}") else f"{location}.{name}"
         found.append({"name": label, "message": (detail[-1] if detail else "")[:MAX_MESSAGE_CHARS]})
-    return {"passed": max(0, total - failures - errors), "failed": failures, "errors": errors}, found
+    return counts, found
 
 
 class RunTestsTool(AgentTool):
@@ -181,76 +188,115 @@ class RunTestsTool(AgentTool):
                          "PYTHONPYCACHEPREFIX": str(Path(child_env["TMPDIR"]) / ("pycache-" + uuid4().hex))}
         timeout = params.get("timeout_ms", 300_000 if suite in {"maven", "gradle"} else 120_000) / 1000
         argv, sandbox_record = ["/bin/sh", "-c", " ".join(_quote(part) for part in command)], {}
-        if self.sandbox is not None:
-            argv, sandbox_record = await self.sandbox.wrap(argv, workspace, owner=context.run_id,
-                timeout_seconds=params.get("timeout_ms", 300_000 if suite in {"maven", "gradle"} else 120_000) / 1000)
         started = monotonic()
-        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-            *argv, cwd=workspace, env=child_env,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT, start_new_session=True,
-        ))
-        try:
-            process = await asyncio.shield(spawn)
-        except asyncio.CancelledError:
-            process = await spawn
-            _terminate(process.pid)
-            await process.communicate()
-            if self.sandbox is not None:
-                await self.sandbox.finish_invocation(sandbox_record)
-            raise
-
-        captured = bytearray()
-
-        async def capture():
-            while chunk := await process.stdout.read(8192):
-                room = max(0, MAX_CAPTURE_BYTES - len(captured))
+        captured, trailing = bytearray(), bytearray()
+        daemon_res = None
+        if self.sandbox is not None and self.sandbox.supports_daemon:
+            def _on_test_chunk(chunk: bytes) -> None:
+                room = MAX_CAPTURE_BYTES - len(captured)
                 captured.extend(chunk[:room])
+                if len(chunk) > room:
+                    if not trailing:
+                        trailing.extend(captured[-OUTPUT_TAIL_CHARS:])
+                    trailing.extend(chunk[room:])
+                    del trailing[:-OUTPUT_TAIL_CHARS]
 
-        reader = asyncio.create_task(capture())
-        waiter = asyncio.create_task(process.wait())
-        timed_out = False
-        try:
-            done, _ = await asyncio.wait({waiter, reader}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
-            if not done:
-                timed_out = True
-                _terminate(process.pid)
-            await asyncio.gather(waiter, reader, return_exceptions=timed_out)
-        except BaseException:
-            _terminate(process.pid)
-            await asyncio.gather(waiter, reader, return_exceptions=True)
-            raise
-        finally:
-            _terminate(process.pid)
+            daemon_res = await self.sandbox.run_in_daemon(
+                argv, workspace, owner=context.run_id,
+                timeout_seconds=params.get("timeout_ms", 300_000 if suite in {"maven", "gradle"} else 120_000) / 1000,
+                on_chunk=_on_test_chunk, signal=signal,
+            )
+
+        if daemon_res is not None:
+            res, sandbox_record = daemon_res
+            timed_out = res.timed_out or res.exit_code == 124
+            returncode = res.exit_code
+        else:
             if self.sandbox is not None:
-                await self.sandbox.finish_invocation(sandbox_record)
+                argv, sandbox_record = await self.sandbox.wrap(argv, workspace, owner=context.run_id,
+                    timeout_seconds=params.get("timeout_ms", 300_000 if suite in {"maven", "gradle"} else 120_000) / 1000)
+            started = monotonic()
+            spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+                *argv, cwd=workspace, env=child_env,
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+            ))
+            try:
+                process = await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                process = await spawn
+                _terminate(process.pid)
+                await process.communicate()
+                if self.sandbox is not None:
+                    await self.sandbox.finish_invocation(sandbox_record)
+                raise
 
-        timed_out = timed_out or (self.sandbox is not None and self.sandbox.settings.host_controller
-                                   and process.returncode == 124)
+            async def capture():
+                # Keep the first diagnostics and the actual final summary. Bound
+                # the rolling tail independently of how long a noisy suite runs.
+                while chunk := await process.stdout.read(8192):
+                    room = MAX_CAPTURE_BYTES - len(captured)
+                    captured.extend(chunk[:room])
+                    if len(chunk) > room:
+                        if not trailing:
+                            trailing.extend(captured[-OUTPUT_TAIL_CHARS:])
+                        trailing.extend(chunk[room:])
+                        del trailing[:-OUTPUT_TAIL_CHARS]
+
+            reader = asyncio.create_task(capture())
+            waiter = asyncio.create_task(process.wait())
+            timed_out = False
+            aborted = False
+            try:
+                done, _ = await asyncio.wait({waiter, reader}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    timed_out = True
+                    _terminate(process.pid)
+                await asyncio.gather(waiter, reader, return_exceptions=timed_out)
+            except BaseException:
+                aborted = True
+                _terminate(process.pid)
+                await asyncio.gather(waiter, reader, return_exceptions=True)
+                raise
+            finally:
+                _terminate(process.pid)
+                if self.sandbox is not None:
+                    await self.sandbox.finish_invocation(
+                        sandbox_record, clean_exit=(not timed_out and not aborted and process.returncode == 0))
+
+            timed_out = timed_out or (self.sandbox is not None and self.sandbox.settings.host_controller
+                                       and process.returncode == 124)
+            returncode = process.returncode
+        if trailing:
+            marker = b"\n[... output omitted ...]\n"
+            captured[-(len(marker) + len(trailing)):] = marker + trailing
         output = captured.decode("utf-8", errors="replace")
         duration = (monotonic() - started) * 1000
         counts, failures = (summarize_unittest(output) if suite == "unittest"
                             else summarize_pytest(output) if suite == "pytest"
                             else ({}, []))
-        if not counts and not failures and (process.returncode != 0 or timed_out):
+        if not counts and not failures and (returncode != 0 or timed_out):
             # Unknown runner output: keep the tail, which holds the summary line.
             tail = [line for line in output.strip().splitlines() if line.strip()][-8:]
             failures = [{"name": "output", "message": line[:MAX_MESSAGE_CHARS]} for line in tail[-3:]]
         kept = failures[:params.get("max_failures", 5)]
-        verdict = "timed out" if timed_out else ("passed" if process.returncode == 0 else "failed")
-        header = [f"Suite: {suite} ({' '.join(command)})", f"Result: {verdict} (exit {process.returncode}) "
+        verdict = "timed out" if timed_out else ("passed" if returncode == 0 else "failed")
+        # Exit zero alone cannot establish that a check actually ran.
+        if verdict == "passed" and counts and not counts["passed"]:
+            verdict = "inconclusive"
+        header = [f"Suite: {suite} ({' '.join(command)})", f"Result: {verdict} (exit {returncode}) "
                                                           f"in {duration:.0f}ms"]
         if counts:
             header.append("Counts: " + ", ".join(f"{value} {name}" for name, value in counts.items()))
         if kept:
             header.append(f"Failures ({len(failures)} total, showing {len(kept)}):")
             header.extend(f"{number}. {item['name']} - {item['message']}" for number, item in enumerate(kept, 1))
-        tail = output.strip()[-OUTPUT_TAIL_CHARS:] if process.returncode != 0 or timed_out else ""
+        tail = output.strip()[-OUTPUT_TAIL_CHARS:] if returncode != 0 or timed_out else ""
         text = "\n".join(header) + ("\n--- output tail ---\n" + tail if tail else "")
         return AgentToolResult(
-            content=[TextContent(text)], is_error=timed_out or process.returncode != 0,
+            content=[TextContent(text)], is_error=timed_out or returncode != 0,
             outcome_unknown=timed_out,
-            details={"suite": suite, "command": command, "exit_code": process.returncode,
+            details={"suite": suite, "command": command, "exit_code": returncode,
                      "duration_ms": round(duration, 1), "counts": counts,
                      "failures": failures[:20], "timed_out": timed_out,
                      **({"boundary": sandbox_record} if sandbox_record else {}),

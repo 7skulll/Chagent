@@ -110,6 +110,19 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(current[:len(previous)], previous,
                              "an earlier turn must remain a byte-identical prefix")
 
+    async def test_request_owns_its_system_sections_and_nested_tool_schema(self):
+        tools = [Tool("echo", "test", {"properties": {"text": {"type": "string"}}})]
+        history = [self.record(1, UserMessage("go", 1))]
+        builder = BasicContextBuilder()
+        first = await builder.build(history, self.model, tools)
+        system = first.request.messages[0]
+        system.tools_added[0].parameters["properties"]["text"].clear()
+        system.sections.clear()
+        second = await builder.build(history, self.model, tools)
+        fresh = second.request.messages[0]
+        self.assertTrue(fresh.sections)
+        self.assertEqual(fresh.tools_added[0].parameters["properties"]["text"], {"type": "string"})
+
     async def test_task_constraints_and_tools_count_against_budget(self):
         history = [self.record(1, UserMessage("hello", 1))]
         state = TaskState(goal="finish task", constraints=["不要修改数据库"], pending=["verify"], revision=4)
@@ -208,9 +221,57 @@ class CountingTests(unittest.IsolatedAsyncioTestCase):
         # A second turn in the same run only projects and counts the new messages.
         appended = history + [StoredMessage(uuid4(), history[-1].sequence + 1, UserMessage("more", 1), history[-1].run_id)]
         second = await builder.build(appended, self.model, [], current_run_id=history[-1].run_id, cache=cache)
-        self.assertLessEqual(counter.serialized - baseline, len(appended) + 8,
+        self.assertLessEqual(counter.serialized - baseline, 2,
                              "a cached projection must not be recomputed for new turns")
         self.assertEqual(second.snapshot.message_count, first.snapshot.message_count + 1)
+
+    async def test_turn_selection_reads_each_cost_at_most_twice_on_average(self):
+        # Serialization counts alone cannot detect repeatedly summing cached costs.
+        class MeteredProjection:
+            def __init__(self, projection, cache):
+                self.projection = projection
+                self.cache = cache
+
+            @property
+            def cost(self):
+                self.cache.reads += 1
+                return self.projection.cost
+
+            def __getattr__(self, name):
+                return getattr(self.projection, name)
+
+        class MeteredCache(ProjectionCache):
+            reads = 0
+
+            def project(self, item, counter):
+                return MeteredProjection(super().project(item, counter), self)
+
+        history = self.history(80)
+        cache = MeteredCache()
+        built = await BasicContextBuilder().build(history, self.model, [], cache=cache)
+        self.assertEqual(len(built.snapshot.source_message_ids), len(history))
+        self.assertLessEqual(cache.reads, 2 * len(history))
+
+    async def test_cached_costs_follow_counter_additivity(self):
+        history = self.history(4)
+        cache = ProjectionCache()
+        await BasicContextBuilder(counter=RecordingCounter(False)).build(history, self.model, [], cache=cache)
+        builder = BasicContextBuilder(counter=RecordingCounter(True))
+        cached = await builder.build(history, self.model, [], cache=cache)
+        fresh = await builder.build(history, self.model, [])
+        self.assertEqual(self.snapshot(cached), self.snapshot(fresh))
+
+    async def test_scaled_whole_turns_match_exact_counting(self):
+        history = [StoredMessage(uuid4(), 0, SystemMessage("pinned", 0), None), *self.history(15)]
+        for limit in (5, 100):
+            policy = ContextPolicy(max_history_messages=limit, safety_tokens=0)
+            model = Model("test", "test", "fake", 14000, 128)
+            results = []
+            for additive in (True, False):
+                builder = BasicContextBuilder(counter=RecordingCounter(additive), policy=policy)
+                built = await builder.build(history, model, [], current_run_id=history[1].run_id, scale=1.375)
+                results.append((built.request, built.snapshot))
+            self.assertEqual(*results)
 
     async def test_non_additive_counter_never_prices_single_messages(self):
         """Only additive counters consume per-message costs, so the fallback must not compute one."""
@@ -224,6 +285,32 @@ class CountingTests(unittest.IsolatedAsyncioTestCase):
         await BasicContextBuilder(counter=additive).build(
             history, self.model, [], current_run_id=history[-1].run_id)
         self.assertIn(1, additive.lengths, "an additive counter projects each message once")
+
+    async def test_cached_text_and_signed_tool_results_are_isolated(self):
+        run = uuid4()
+        history = [
+            StoredMessage(uuid4(), 1, UserMessage("go", 1), run),
+            StoredMessage(uuid4(), 2, AssistantMessage(
+                [ToolCall("id", "echo", {"nested": [{"value": 1}]}, thought_signature="call-sig")], "fake", "test", "test", 2, "toolUse"), run),
+            StoredMessage(uuid4(), 3, ToolResultMessage(
+                "id", "echo", [TextContent("before", "sig")], False, 3, details={"private": 1}), run),
+        ]
+        cache, builder = ProjectionCache(), BasicContextBuilder()
+        first = await builder.build(history, self.model, [], cache=cache)
+        first.request.messages[1].content = "changed"
+        first.request.messages[2].content[0].arguments["nested"][0]["value"] = 2
+        first.request.messages[2].content[0].thought_signature = "changed"
+        first.request.messages[-1].content[0].text = "after"
+        first.request.messages[-1].content[0].text_signature = "changed"
+        second = await builder.build(history, self.model, [], cache=cache)
+        self.assertEqual(second.request.messages[1].content, "go")
+        call = second.request.messages[2].content[0]
+        self.assertEqual(call.arguments["nested"][0]["value"], 1)
+        self.assertEqual(call.thought_signature, "call-sig")
+        self.assertEqual(call, history[1].message.content[0])
+        self.assertEqual(second.request.messages[-1].content, [TextContent("before", "sig")])
+        self.assertIsNone(second.request.messages[-1].details)
+        self.assertEqual(history[-1].message.details, {"private": 1})
 
     async def test_cached_projection_does_not_leak_mutations_into_later_builds(self):
         history = self.history(3)

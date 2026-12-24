@@ -7,6 +7,7 @@ would catch.
 """
 
 import asyncio
+from collections import deque
 import os
 from pathlib import Path
 import shlex
@@ -28,7 +29,25 @@ from chagent.tools.builtin import create_builtin_registry
 from chagent.tools.command import ExecCommandTool
 from chagent.tools.context import ToolContext
 from chagent.tools.executor import ToolExecutor
-from chagent.tools.processes import ProcessLimitError, ProcessManager, ProcessTool
+from chagent.tools.processes import ManagedProcess, ProcessLimitError, ProcessManager, ProcessTool
+
+
+class ProcessWindowTests(unittest.TestCase):
+    def test_recent_reads_skip_older_chunks_and_preserve_gap_semantics(self):
+        class NoScan(deque):
+            def __iter__(self):
+                raise AssertionError("A tail read scanned old output")
+
+        record = ManagedProcess("id", uuid4(), "cmd", Path("."), [], {}, 0, None, 6)
+        for chunk in ("abc", "def", "你好！"):
+            record.feed(chunk.encode())
+        self.assertEqual(record.page(0), ("def你好！", 3))
+        self.assertEqual(record.page(5), ("f你好！", None))
+        record.chunks = NoScan(record.chunks)
+        self.assertEqual(record.page(6), ("你好！", None))
+        self.assertEqual(record.page(7), ("好！", None))
+        self.assertEqual(record.page(9), ("", None))
+        self.assertEqual(record.page(12), ("", None))
 
 
 def python(source: str) -> str:

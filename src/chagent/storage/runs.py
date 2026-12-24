@@ -365,21 +365,24 @@ class RunRepository:
         await self.flush_events(run_id)
         async with self.database.transaction() as connection:
             await self.check_owner(connection, run_id)
+            events: list[EventItem] = []
             for index, (identity, call) in enumerate(zip(identities, calls)):
-                arguments = postgres_json_safe(call.arguments)
-                # An attempt is one execution of one invocation. The count runs in
-                # this transaction, so two identical calls in one batch are 1 and 2,
-                # and a retry in a later turn is 2 rather than a fresh 1.
+                # The run lock serializes batches. Each INSERT sees earlier calls
+                # in this batch, including equivalent JSONB arguments.
+                arguments = Jsonb(postgres_json_safe(call.arguments))
                 cursor = await connection.execute(
-                    "SELECT count(*) AS n FROM tool_calls WHERE run_id = %s AND name = %s "
-                    "AND arguments = %s", (run_id, call.name, Jsonb(arguments)))
-                attempt = (await cursor.fetchone())["n"] + 1
-                await connection.execute(
                     "INSERT INTO tool_calls (id, run_id, model_call_id, call_id, name, arguments, status, "
-                    "call_index, attempt) VALUES (%s, %s, %s, %s, %s, %s, 'queued', %s, %s)",
-                    (identity, run_id, model_call_id, call.id, call.name, Jsonb(arguments), index, attempt))
-                await self._event(connection, run_id, "tool_queued", {
-                    "tool_call_id": call.id, "name": call.name, "attempt": attempt}, locked=True)
+                    "call_index, attempt) "
+                    "SELECT %s, %s, %s, %s, %s, %s, 'queued', %s, count(*) + 1 "
+                    "FROM tool_calls WHERE run_id = %s AND name = %s AND arguments = %s "
+                    "RETURNING attempt",
+                    (identity, run_id, model_call_id, call.id, call.name, arguments, index,
+                     run_id, call.name, arguments))
+                attempt = (await cursor.fetchone())["attempt"]
+                events.append(("tool_queued", {
+                    "tool_call_id": call.id, "name": call.name, "attempt": attempt}))
+            if events:
+                await self._insert_events(connection, run_id, events)
         self.notifications.notify(run_id)
         return identities
 

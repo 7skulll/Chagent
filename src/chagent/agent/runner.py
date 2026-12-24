@@ -16,7 +16,8 @@ from chagent.agent.budget import RunBudget
 from chagent.agent.types import FinishDecision, RunState
 from chagent.agent.stream_writer import TextStreamWriter
 from chagent.agent.turn_note import turn_note
-from chagent.context.builder import ContextBudgetError, ContextBuilder
+from chagent.agent.work_plan import WorkPlan
+from chagent.context.builder import BuiltContext, ContextBudgetError, ContextBuilder
 from chagent.context.manager import ContextManager
 from chagent.memory.service import MemoryService
 from chagent.domain.memories import MemoryProposal
@@ -30,6 +31,7 @@ from chagent.tools.executor import ToolExecutor
 from chagent.tools.base import AgentToolResult
 from chagent.tools.context import ToolContext
 from chagent.tools.scheduler import ToolScheduler
+from chagent.tools.workspace import WorkspaceFS
 from chagent.workspace_manifest import ManifestCache, snapshot, diff
 from chagent.hostexec.network_audit import NetworkAudit
 
@@ -57,6 +59,26 @@ def decide_next_step(results: list[AgentToolResult]) -> FinishDecision:
     if all(result.terminate for result in results):
         return FinishDecision("complete", "tool_requested_stop")
     return FinishDecision("continue", "tool_results_ready")
+
+
+def validated_calls(message: AssistantMessage) -> list[ToolCall]:
+    """Validate the entire committed response before any tool can run."""
+    if message.stop_reason in {"error", "aborted"}:
+        raise RunExecutionError(message.error_message or "Model request failed",
+                                "model_aborted" if message.stop_reason == "aborted" else "model_error")
+    calls = [block for block in message.content if isinstance(block, ToolCall)]
+    if message.stop_reason == "length":
+        # Even parseable arguments may be silently incomplete after truncation.
+        raise RunExecutionError("Model output was truncated; tools were not executed", "output_limit")
+    if not calls:
+        if message.stop_reason != "stop":
+            raise RunExecutionError("Model requested tools but supplied no calls", "model_protocol_error")
+        return []
+    if message.stop_reason != "toolUse":
+        raise RunExecutionError("Tool calls require toolUse stop reason", "model_protocol_error")
+    if len({call.id for call in calls}) != len(calls):
+        raise RunExecutionError("Duplicate tool call IDs in one response", "model_protocol_error")
+    return calls
 
 
 class AgentRunner:
@@ -300,19 +322,27 @@ class AgentRunner:
             if self.memory_service is not None:
                 self.memory_service.release(run_id)
 
-    def _note_fits(self, messages) -> bool:
-        """Whether the assembled request still fits after the progress note.
-
-        The builder reports a token estimate per selection; adding to the tail
-        after the fact means nothing re-checked the total. Counting here is
-        cheap next to a provider call, and dropping the note on overflow is
-        always better than a request the provider rejects.
-        """
+    def _append_turn_note(self, built: BuiltContext, iteration: int, next_step: str = "") -> None:
+        """Keep progress advice out of the transcript and drop it on overflow."""
+        note = UserMessage(turn_note(iteration, self.max_turns, next_step=next_step), time_ns() // 1_000_000)
+        messages = built.request.messages
         counter = getattr(self.context, "counter", None)
         budget_of = getattr(self.context, "input_budget", None)
-        if counter is None or budget_of is None:
-            return True
-        return counter.count(messages) <= budget_of(self.model)
+        if counter is not None and budget_of is not None:
+            if (getattr(built, "priced_by", None) is counter
+                    and len(messages) == built.snapshot.message_count):
+                # The original check counted wire messages, even when observed
+                # provider usage superseded the coarse estimate for selection.
+                cost = (built.snapshot.coarse_token_estimate + built.snapshot.memory_token_estimate
+                        + counter.count([note]))
+            else:
+                cost = counter.count([*messages, note])
+            if cost > budget_of(self.model):
+                # Preserve the original scheduling note in tight contexts.
+                if next_step:
+                    self._append_turn_note(built, iteration)
+                return
+        messages.append(note)
 
     def _manifest_cache(self, root) -> ManifestCache:
         """The digest cache for one workspace, oldest evicted first."""
@@ -504,95 +534,76 @@ class AgentRunner:
         await self.runs.flush_events(run_id)
         return RunResult(run_id, session_id, message, "explicit_memory")
 
+    async def _prepare_turn(self, state: RunState, executor: ToolExecutor,
+                            prompt_mode: str | None, next_step: str = "") -> BuiltContext:
+        """Refresh declarations before context selection, then add transient inputs."""
+        session_id, run_id = state.session.id, state.run_id
+        state.refresh_tools(executor.registry)
+        try:
+            if self.context_manager is not None:
+                built = await self.context_manager.prepare(
+                    session_id, run_id, self.model, self.client, state.tools, state=state,
+                    prompt_mode=prompt_mode, deferred=executor.registry.deferred_index())
+            else:
+                built = await self.context.build(state.history, self.model, state.tools,
+                                                 task_state=state.task_state, current_run_id=run_id,
+                                                 recovery=state.recovery, environment=state.environment,
+                                                 deferred=executor.registry.deferred_index())
+        except ContextBudgetError as error:
+            await self.runs.event(run_id, "context_rejected", {
+                "reason": str(error), "required_tokens": error.required_tokens,
+                "input_budget": error.input_budget,
+            })
+            raise
+        if self.memory_service is not None:
+            built = await self.memory_service.enrich(built, session_id, run_id, state=state)
+        if state.iteration:
+            self._append_turn_note(built, state.iteration, next_step)
+        return built
+
+    async def _model_turn(self, state: RunState, built: BuiltContext) -> tuple[UUID, AssistantMessage]:
+        """Leave the active call visible to failure handling until its response commits."""
+        session_id, run_id = state.session.id, state.run_id
+        model_call_id = await self.runs.start_model_call(run_id, state.iteration, built)
+        # Local outbound metadata is deliberately absent from the stored
+        # model-call request, which remains an audit of the raw transcript.
+        built.request.workspace = state.session.workspace
+        built.request.run_id = run_id
+        built.request.session_id = session_id
+        state.active_model_call_id = model_call_id
+        message = await self._response(run_id, built.request)
+        record = await self.runs.save_response(run_id, session_id, model_call_id, message)
+        state.append_committed(record)
+        state.record_usage(message.usage, after_sequence=record.sequence,
+                           memory_tokens=built.snapshot.memory_token_estimate,
+                           coarse_tokens=built.snapshot.coarse_token_estimate)
+        state.active_model_call_id = None
+        return model_call_id, message
+
     async def _loop(self, state: RunState, budget=None) -> RunResult:
         run_id, session_id = state.run_id, state.session.id
         # Legacy session mode still selects its stored face in diagnostic builds.
         # Production unified runners map both legacy values to one executor.
         executor = self.executor_for(state.session.mode)
         prompt_mode = self.prompt_mode_for(state.session.mode)
+        # Frozen task profiles and legacy sessions keep their original prompts.
+        plan = WorkPlan() if prompt_mode == "unified" else None
         tool_context = ToolContext(
             workspace=state.session.workspace, session_id=session_id, run_id=run_id,
+            workspace_id=state.session.workspace_id,
             workspace_identity=state.workspace_identity, deferred=state.deferred,
             user_skills=state.user_skills, loaded_user_skills=state.loaded_user_skills,
             task_id=self.task_execution.task_id if self.task_execution is not None else None,
         )
         for iteration in range(self.max_turns):
-            from chagent.tools.workspace import WorkspaceFS
             WorkspaceFS(state.session.workspace, expected_identity=state.workspace_identity)
             state.iteration = iteration
-            # The declared face, not the registry, decides the prefix: a tool the
-            # model loaded through tool_search changes it just as a registry change
-            # would, and neither may go unnoticed. The key is O(1) so an unchanged
-            # face costs nothing per turn.
-            key = (executor.registry.revision, len(state.deferred.names))
-            if key != state.declared_key:
-                state.tools = executor.registry.declarations(state.deferred.names)
-                state.declared_key = key
-                state.tool_revision += 1
-                state.context_revision += 1
-                # Tool declarations live in the system message; a new set means
-                # the anchor describes a prompt this run will never send again.
-                state.observed = None
-            try:
-                if self.context_manager is not None:
-                    built = await self.context_manager.prepare(
-                        session_id, run_id, self.model, self.client, state.tools, state=state,
-                        prompt_mode=prompt_mode, deferred=executor.registry.deferred_index())
-                else:
-                    built = await self.context.build(state.history, self.model, state.tools,
-                                                     task_state=state.task_state, current_run_id=run_id,
-                                                     recovery=state.recovery, environment=state.environment,
-                                                     deferred=executor.registry.deferred_index())
-            except ContextBudgetError as error:
-                await self.runs.event(run_id, "context_rejected", {
-                    "reason": str(error), "required_tokens": error.required_tokens,
-                    "input_budget": error.input_budget,
-                })
-                raise
-            if self.memory_service is not None:
-                built = await self.memory_service.enrich(built, session_id, run_id, state=state)
-            # Trailing, unpersisted, and outside the cached system prefix. The
-            # model cannot see the loop, so without this it cannot tell a first
-            # turn from the last one it will get. The transcript renderer merges
-            # consecutive user-role messages, so on the wire this rides with the
-            # tool result as a second part rather than as a new turn.
-            if iteration:
-                messages = built.request.messages
-                messages.append(UserMessage(turn_note(iteration, self.max_turns), time_ns() // 1_000_000))
-                # Selection sized this request to fit, and compaction may have
-                # just run. A few dozen tokens of advice is not worth pushing
-                # the request past the window, so the note yields.
-                if not self._note_fits(messages):
-                    messages.pop()
-            model_call_id = await self.runs.start_model_call(run_id, iteration, built)
-            # Local outbound metadata is deliberately absent from the stored
-            # model-call request, which remains an audit of the raw transcript.
-            built.request.workspace = state.session.workspace
-            built.request.run_id = run_id
-            state.active_model_call_id = model_call_id
-            message = await self._response(run_id, built.request)
-            record = await self.runs.save_response(run_id, session_id, model_call_id, message)
-            state.append_committed(record)
-            state.record_usage(message.usage, after_sequence=record.sequence,
-                               memory_tokens=built.snapshot.memory_token_estimate,
-                               coarse_tokens=built.snapshot.coarse_token_estimate)
-            state.active_model_call_id = None
-            if message.stop_reason in {"error", "aborted"}:
-                raise RunExecutionError(message.error_message or "Model request failed",
-                                        "model_aborted" if message.stop_reason == "aborted" else "model_error")
-            calls = [block for block in message.content if isinstance(block, ToolCall)]
-            if message.stop_reason == "length":
-                # Even parseable arguments may be silently incomplete after truncation.
-                raise RunExecutionError("Model output was truncated; tools were not executed", "output_limit")
+            built = await self._prepare_turn(state, executor, prompt_mode, plan.next_step if plan else "")
+            model_call_id, message = await self._model_turn(state, built)
+            calls = validated_calls(message)
             if not calls:
-                if message.stop_reason != "stop":
-                    raise RunExecutionError("Model requested tools but supplied no calls", "model_protocol_error")
                 decision = decide_next_step([])
                 return RunResult(run_id, session_id, message, decision.reason)
-            if message.stop_reason != "toolUse":
-                raise RunExecutionError("Tool calls require toolUse stop reason", "model_protocol_error")
-            if len({call.id for call in calls}) != len(calls):
-                raise RunExecutionError("Duplicate tool call IDs in one response", "model_protocol_error")
             # Disposable task commands already address the remote /workspace.
             # Only local tools need virtual paths restored to their host root.
             if self.task_execution is None:
@@ -609,6 +620,8 @@ class AgentRunner:
             decision = decide_next_step(batch.results)
             if decision.action == "complete":
                 return RunResult(run_id, session_id, None, decision.reason, batch.messages)
+            if plan is not None:
+                plan.observe(calls, batch.results, executor.registry)
         raise RunExecutionError("Maximum model turns exceeded", "turn_limit")
 
     async def _response(self, run_id: UUID, request: ModelRequest) -> AssistantMessage:

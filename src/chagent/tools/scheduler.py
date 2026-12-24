@@ -44,6 +44,55 @@ class ToolOutcome:
     message: ToolResultMessage
 
 
+class _ToolProgress:
+    """Keep only the latest preview. Silent tools need no queue or reporter task."""
+
+    def __init__(self, runs: RunRepository, run_id: UUID, call: ToolCall,
+                 failure: asyncio.Future, signal: asyncio.Event):
+        self.runs, self.run_id, self.call = runs, run_id, call
+        self.failure, self.signal = failure, signal
+        self.updates: asyncio.Queue[str | None] | None = None
+        self.reporter: asyncio.Task | None = None
+        self.accepting = True
+
+    def publish(self, partial: AgentToolResult) -> None:
+        if not self.accepting:
+            return
+        preview = "\n".join(getattr(block, "text", "")[:2048] for block in partial.content[:4])[:2048]
+        if self.updates is None:
+            self.updates = asyncio.Queue(maxsize=1)
+            self.reporter = asyncio.create_task(self._report(self.updates), name=f"tool-progress-{self.call.id}")
+            self.reporter.add_done_callback(self._failed)
+        if self.updates.full():
+            self.updates.get_nowait()
+        self.updates.put_nowait(preview)
+
+    async def _report(self, updates: asyncio.Queue[str | None]) -> None:
+        while (preview := await updates.get()) is not None:
+            await self.runs.event(self.run_id, "tool_progress", {
+                "tool_call_id": self.call.id, "name": self.call.name, "text": preview})
+
+    def _failed(self, task: asyncio.Task) -> None:
+        if not task.cancelled():
+            error = task.exception()
+            if error is not None and not self.failure.done() and not self.signal.is_set():
+                self.failure.set_result(error)
+
+    async def drain(self) -> None:
+        self.accepting = False
+        if self.reporter is not None and self.updates is not None:
+            if not self.reporter.done():
+                await self.updates.put(None)
+            await self.reporter
+
+    async def close(self) -> None:
+        self.accepting = False
+        if self.reporter is not None:
+            if not self.reporter.done():
+                self.reporter.cancel()
+            await asyncio.gather(self.reporter, return_exceptions=True)
+
+
 class _WorkspaceGate:
     """Writer-preferring gate shared by batches using the same workspace."""
 
@@ -168,34 +217,7 @@ class ToolScheduler:
 
         async def execute_one(index):
             call = calls[index]
-            updates = asyncio.Queue(maxsize=1)
-            reporter = None
-            accepting = True
-
-            async def report_updates():
-                while (preview := await updates.get()) is not None:
-                    await self.runs.event(context.run_id, "tool_progress", {
-                        "tool_call_id": call.id, "name": call.name, "text": preview})
-
-            def report_failure(task):
-                if not task.cancelled():
-                    error = task.exception()
-                    if error is not None and not failure.done() and not signal.is_set():
-                        failure.set_result(error)
-
-            def on_update(partial):
-                nonlocal reporter
-                if not accepting:
-                    return
-                # Progress is a bounded preview, never the authoritative result.
-                preview = "\n".join(getattr(block, "text", "")[:2048] for block in partial.content[:4])[:2048]
-                if updates.full():
-                    updates.get_nowait()
-                updates.put_nowait(preview)
-                if reporter is None:
-                    reporter = asyncio.create_task(report_updates(), name=f"tool-progress-{call.id}")
-                    reporter.add_done_callback(report_failure)
-
+            progress = _ToolProgress(self.runs, context.run_id, call, failure, signal)
             started = monotonic_ns()
             # Waiting for a command is not the run spending its thinking budget.
             # A verified Maven build alone can outlast a short run ceiling, and
@@ -205,7 +227,7 @@ class ToolScheduler:
             if budget is not None:
                 budget.pause()
             try:
-                result = await executor.execute(call, context=context, signal=signal, on_update=on_update)
+                result = await executor.execute(call, context=context, signal=signal, on_update=progress.publish)
                 result = with_failure(result, attempts.get(identities[index]))
                 grant = grants.get(index)
                 if grant is not None:
@@ -218,18 +240,11 @@ class ToolScheduler:
                     is_error=result.is_error, timestamp=time_ns() // 1_000_000,
                     details=result.details, usage=result.usage,
                     duration_ms=(monotonic_ns() - started) // 1_000_000))
-                accepting = False
-                if reporter is not None:
-                    await updates.put(None)
-                    await reporter
+                await progress.drain()
             finally:
                 if budget is not None:
                     budget.resume()
-                accepting = False
-                if reporter is not None:
-                    if not reporter.done():
-                        reporter.cancel()
-                    await asyncio.gather(reporter, return_exceptions=True)
+                await progress.close()
 
         async def run_group(parallel, indices):
             nonlocal workers, commit_task

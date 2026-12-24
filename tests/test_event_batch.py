@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from psycopg import AsyncConnection, sql
@@ -47,6 +48,32 @@ class EventBatchTests(unittest.IsolatedAsyncioTestCase):
     async def flush_tasks(self):
         return [task for task in asyncio.all_tasks()
                 if not task.done() and task.get_name().startswith("run-event-flush-")]
+
+    async def test_queue_batches_events_without_changing_attempts_or_order(self):
+        from psycopg.types.json import Jsonb
+        from chagent.domain.messages import ToolCall
+
+        for iteration in range(2):
+            model_id = uuid4()
+            async with self.database.transaction() as connection:
+                await connection.execute(
+                    "INSERT INTO model_calls (id, run_id, iteration, request, context_snapshot) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    (model_id, self.run_id, iteration, Jsonb({}), Jsonb({})))
+            calls = [ToolCall("a", "echo", {"a": 1, "b": 2}),
+                     ToolCall("b", "echo", {"a": 2, "b": 2}),
+                     ToolCall("c", "echo", {"b": 2, "a": 1.0})]
+            with patch.object(self.runs, "_insert_events", wraps=self.runs._insert_events) as insert:
+                ids = await self.runs.queue_tool_calls(self.run_id, model_id, calls)
+                insert.assert_awaited_once()
+            attempts = await self.runs.call_attempts(ids)
+            expected = [1 + 2 * iteration, 1 + iteration, 2 + 2 * iteration]
+            self.assertEqual([attempts[key] for key in ids], expected)
+            queued = [row["payload"] for row in await self.runs.events(self.run_id)
+                      if row["type"] == "tool_queued"]
+            self.assertEqual(len(queued), 3 * (iteration + 1))
+            self.assertEqual([(row["tool_call_id"], row["attempt"]) for row in queued[-3:]],
+                             list(zip("abc", expected)))
 
     async def test_tool_lifecycle_events_bind_to_stable_record_identity(self):
         from psycopg.types.json import Jsonb

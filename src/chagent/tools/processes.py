@@ -126,8 +126,13 @@ class ManagedProcess:
         """Retained text from ``since``, plus the cursor that was already dropped."""
         since = max(0, min(since, self.cursor))
         missed = None if since >= self.window_start else self.window_start
-        text = "".join(self.chunks)[max(since, self.window_start) - self.window_start:]
-        return text, missed
+        # Polls and short tails need no copy of the preceding output window.
+        remaining = self.cursor - max(since, self.window_start)
+        if not remaining:
+            return "", missed
+        if remaining <= len(self.chunks[-1]):
+            return self.chunks[-1][-remaining:], missed
+        return "".join(self.chunks)[-remaining:], missed
 
     def snapshot(self) -> dict:
         return {

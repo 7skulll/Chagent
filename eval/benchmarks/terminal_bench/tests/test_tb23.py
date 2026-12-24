@@ -94,3 +94,38 @@ class LiveBudgetTests(unittest.IsolatedAsyncioTestCase):
                 self.fail("Over-budget response was released to the runner")
         self.assertEqual(provider.calls, 1)
         self.assertTrue(guard.violation)
+
+
+class BudgetHandoffTests(unittest.TestCase):
+    def test_only_known_quiescent_quota_stop_can_be_graded(self):
+        from chagent.agent.runner import RunFailedError, RunExecutionError
+        from eval.benchmarks.terminal_bench.live_policy import can_grade_budget_stop
+
+        reason = "tool call budget exhausted; batch was not executed"
+        guard = SimpleNamespace(
+            violation=reason,
+            unknown_cost=False,
+            account=SimpleNamespace(unknown=False),
+            model_calls=4,
+            usage_calls=4,
+            spent=0.004,
+            trial_cap=0.04,
+        )
+        execution = SimpleNamespace(released=True, uncertain=False)
+        error = RunFailedError(None, reason)
+        error.__cause__ = BudgetExceeded(reason)
+        self.assertTrue(can_grade_budget_stop(error, guard, execution))
+        execution.uncertain = True
+        self.assertFalse(can_grade_budget_stop(error, guard, execution))
+        execution.uncertain = False
+        guard.unknown_cost = True
+        self.assertFalse(can_grade_budget_stop(error, guard, execution))
+        guard.unknown_cost = False
+        guard.violation = "reported cost exceeded a preregistered cap"
+        self.assertFalse(can_grade_budget_stop(error, guard, execution))
+        guard.violation = None
+        error = RunFailedError(None, "Maximum model turns exceeded", "turn_limit")
+        error.__cause__ = RunExecutionError(str(error), "turn_limit")
+        self.assertTrue(can_grade_budget_stop(error, guard, execution))
+        guard.usage_calls = 3
+        self.assertFalse(can_grade_budget_stop(error, guard, execution))

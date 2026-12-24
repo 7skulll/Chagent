@@ -56,6 +56,8 @@ class OpenAIChatClient(HTTPModelClient):
             body["thinking"] = {"type": "enabled" if thinking else "disabled"}
         elif self.settings.provider == "qwen":
             body["enable_thinking"] = thinking
+        if self.settings.provider == "openai" and request.session_id is not None:
+            body["prompt_cache_key"] = f"chagent:{request.session_id}"
         return body
 
     async def decode(self, response: httpx.Response, partial: AssistantMessage) -> AsyncIterator[AssistantMessageEvent]:

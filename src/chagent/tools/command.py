@@ -77,6 +77,44 @@ class ExecCommandTool(AgentTool):
         # matches on; a symlinked workspace (/tmp -> /private/tmp) would
         # otherwise produce a profile that denies even its own directory.
         argv, sandbox_record = ["/bin/sh", "-c", params["cmd"]], {}
+        started = monotonic()
+        if "yield_time_ms" not in params and self.sandbox is not None and self.sandbox.supports_daemon:
+            output = bytearray()
+            limit = params.get("max_output_chars", 1_048_576)
+            truncated = False
+
+            def _on_chunk(chunk: bytes) -> None:
+                nonlocal truncated
+                room = max(0, limit - len(output))
+                output.extend(chunk[:room])
+                truncated = truncated or len(chunk) > room
+                if on_update is not None and room:
+                    on_update(AgentToolResult(content=[TextContent(chunk[:room].decode("utf-8", errors="replace"))]))
+
+            daemon_res = await self.sandbox.run_in_daemon(
+                argv, filesystem.root, owner=context.run_id, workdir=cwd,
+                timeout_seconds=params.get("timeout_ms", 10_000) / 1000,
+                on_chunk=_on_chunk, signal=signal,
+            )
+            if daemon_res is not None:
+                res, sandbox_record = daemon_res
+                timed_out = res.timed_out or res.exit_code == 124
+                text = output.decode("utf-8", errors="replace")
+                if truncated:
+                    text += "\n[Output truncated]"
+                if timed_out:
+                    text += "\n[Command timed out; process group terminated]"
+                details = {
+                    "output": text, "exit_code": res.exit_code,
+                    "wall_time_seconds": monotonic() - started, "workdir": str(cwd),
+                    "truncated": truncated, "timed_out": timed_out,
+                    **({"boundary": sandbox_record} if sandbox_record else {}),
+                }
+                return AgentToolResult(
+                    content=[TextContent(f"Exit code: {res.exit_code}\n{text}")], details=details,
+                    is_error=timed_out or res.exit_code != 0, outcome_unknown=timed_out,
+                )
+
         if self.sandbox is not None:
             argv, sandbox_record = await self.sandbox.wrap(argv, filesystem.root, owner=context.run_id,
                                                            workdir=cwd,
@@ -121,6 +159,7 @@ class ExecCommandTool(AgentTool):
         reader = asyncio.create_task(capture())
         complete = asyncio.gather(waiter, reader)
         timed_out = False
+        aborted = False
         cancellation = asyncio.create_task(signal.wait()) if signal is not None else None
         try:
             if cancellation is None:
@@ -141,6 +180,7 @@ class ExecCommandTool(AgentTool):
                 os.killpg(process.pid, signals.SIGKILL)
             await complete
         except BaseException:
+            aborted = True
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signals.SIGKILL)
             await asyncio.gather(waiter, reader, return_exceptions=True)
@@ -154,7 +194,8 @@ class ExecCommandTool(AgentTool):
                 with suppress(asyncio.CancelledError):
                     await cancellation
             if self.sandbox is not None:
-                await self.sandbox.finish_invocation(sandbox_record)
+                await self.sandbox.finish_invocation(
+                    sandbox_record, clean_exit=(not timed_out and not aborted and process.returncode == 0))
         timed_out = timed_out or (self.sandbox is not None and self.sandbox.settings.host_controller
                                    and process.returncode == 124)
         text = output.decode("utf-8", errors="replace")

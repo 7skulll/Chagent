@@ -13,12 +13,24 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
+from time import monotonic
 from typing import Sequence
 from uuid import UUID, uuid4
 
 from chagent.tools.container_policy import ContainerPolicy
 
 from chagent.boundaries import validate_workspace
+
+_COMMAND_WORKER_SOURCE: str | None = None
+
+
+def _command_worker_source() -> str:
+    global _COMMAND_WORKER_SOURCE
+    if _COMMAND_WORKER_SOURCE is None:
+        from chagent.hostexec import command_worker
+        _COMMAND_WORKER_SOURCE = Path(command_worker.__file__).read_text()
+    return _COMMAND_WORKER_SOURCE
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,8 +90,23 @@ class Sandbox:
         self.container_policy = ContainerPolicy()
         self._environments: dict[str, dict] = {}
         self._cleanup_pending: set[str] = set()
+        self._verified_runs: dict[str, tuple[str, Path]] = {}
+        self._image_id_cache: dict[str, tuple[float, str]] = {}
+        self._repo_digests_cache: dict[str, list | None] = {}
+        self._daemons: dict[str, object] = {}
+        self.use_daemon: bool = True
+        self.image_cache_ttl: float = 30.0
         self.database = None
         self.owner_guard = None
+
+    @property
+    def supports_daemon(self) -> bool:
+        return self.use_daemon and type(self) is Sandbox and self.settings.host_controller
+
+    async def _close_daemon(self, name: str) -> None:
+        client = self._daemons.pop(name, None)
+        if client is not None:
+            await client.close()
 
     def _lease_lock(self, name: str) -> asyncio.Lock:
         return self._lease_locks.setdefault(name, asyncio.Lock())
@@ -102,10 +129,11 @@ class Sandbox:
                 else:
                     self._site_uses.pop(name, None)
 
-    async def _touch_container(self, root: Path, name: str, image_id: str) -> None:
+    async def _touch_container(self, root: Path, name: str, image_id: str, *, stale: bool | None = None) -> None:
         if self.database is None:
             return
-        stale = await self.image_stale(image_id)
+        if stale is None:
+            stale = await self.image_stale(image_id)
         state = "stale_image" if stale else "ready"
         async with self.database.connection() as connection:
             await connection.execute(
@@ -119,10 +147,17 @@ class Sandbox:
 
     async def image_stale(self, container_image_id: str) -> bool:
         image = os.environ.get("CHAGENT_EXECUTOR_IMAGE", "chagent:local")
+        now = monotonic()
+        cached = self._image_id_cache.get(image)
+        if cached is not None and now - cached[0] < self.image_cache_ttl:
+            return cached[1] != container_image_id
         code, current = await self._docker("image", "inspect", image, "--format", "{{.Id}}")
         if code:
+            self._image_id_cache.pop(image, None)
             raise RuntimeError("Configured executor image is unavailable")
-        return current.strip() != container_image_id
+        current_id = current.strip()
+        self._image_id_cache[image] = (now, current_id)
+        return current_id != container_image_id
 
     async def container_detail(self, workspace: Path) -> dict:
         root = validate_workspace(Path(workspace))
@@ -178,6 +213,8 @@ class Sandbox:
                         raise RuntimeError("Stop the website before rebuilding")
                     await self._remove_container(name, "Could not remove old workspace container: ")
                 self._cleanup_pending.discard(name)
+                self._image_id_cache.clear()
+                self._invalidate_verified(name)
                 async with database.connection() as connection:
                     await connection.execute(
                         "UPDATE container_invocations SET cleanup_confirmed=true WHERE container_name=%s", (name,))
@@ -271,7 +308,8 @@ class Sandbox:
                     code, message = await self._docker("start", name)
                     if code:
                         raise RuntimeError("Could not restart workspace container: " + message[-400:])
-                await self._touch_container(root, name, details.get("Image", ""))
+                await self._touch_container(root, name, details.get("Image", ""),
+                                            stale=self._environments[name]["image_stale"])
                 return name
             if allow_cleanup_pending:
                 raise RuntimeError("Workspace container is absent; no service to stop")
@@ -288,8 +326,14 @@ class Sandbox:
             if differences:
                 raise RuntimeError("New workspace container violates policy: " + ", ".join(differences))
             await self._remember_environment(name, root, details)
-            await self._touch_container(root, name, details["Image"])
+            await self._touch_container(root, name, details["Image"],
+                                        stale=self._environments[name]["image_stale"])
             return name
+
+    def _invalidate_verified(self, container_name: str) -> None:
+        stale_owners = [owner for owner, (cname, _) in self._verified_runs.items() if cname == container_name]
+        for owner in stale_owners:
+            self._verified_runs.pop(owner, None)
 
     async def wrap(self, argv: Sequence[str], workspace: Path, *, owner=None,
                    workdir: Path | None = None, timeout_seconds: float | None = None) -> tuple[list[str], dict]:
@@ -299,25 +343,32 @@ class Sandbox:
         if self.settings.host_controller:
             if owner is None:
                 raise ValueError("Container command requires a run owner")
+            owner_key = str(owner)
             name = self.container_name(policy.workspace)
-            async with self._lease_lock(name):
-                self._run_containers[str(owner)] = name
-            try:
-                name = await self.ensure_container(policy.workspace)
+            verified = self._verified_runs.get(owner_key)
+            if (verified == (name, policy.workspace) and name not in self._cleanup_pending
+                    and name in self._environments):
+                pass
+            else:
                 async with self._lease_lock(name):
-                    self._run_containers[str(owner)] = name
-            except BaseException:
-                async with self._lease_lock(name):
-                    self._run_containers.pop(str(owner), None)
-                raise
+                    self._run_containers[owner_key] = name
+                try:
+                    name = await self.ensure_container(policy.workspace)
+                    async with self._lease_lock(name):
+                        self._run_containers[owner_key] = name
+                    self._verified_runs[owner_key] = (name, policy.workspace)
+                except BaseException:
+                    async with self._lease_lock(name):
+                        self._run_containers.pop(owner_key, None)
+                    self._verified_runs.pop(owner_key, None)
+                    raise
             scratch = f"/tmp/chagent-run-{owner}"
             cwd = validate_workspace(workdir or policy.workspace)
             if cwd != policy.workspace and not cwd.is_relative_to(policy.workspace):
                 raise PermissionError("Command directory is outside workspace")
             invocation = uuid4().hex
             control = f"{scratch}/calls/{invocation}"
-            from chagent.hostexec import command_worker
-            source = Path(command_worker.__file__).read_text()
+            source = _command_worker_source()
             if self.database is not None:
                 async with self.database.connection() as connection:
                     await connection.execute(
@@ -338,36 +389,136 @@ class Sandbox:
         manifest = self.container_policy.manifest(details, root)
         if not manifest['container_id'] or not manifest['image_id']:
             raise RuntimeError("Container environment identity unavailable")
-        code, raw = await self._docker("image", "inspect", details['Image'], "--format", "{{json .RepoDigests}}")
-        manifest['repo_digests'] = json.loads(raw) if code == 0 and raw.strip() else None
-        manifest['image_stale'] = await self.image_stale(details['Image'])
+        image_id = details['Image']
+        if image_id in self._repo_digests_cache:
+            manifest['repo_digests'] = self._repo_digests_cache[image_id]
+        else:
+            code, raw = await self._docker("image", "inspect", image_id, "--format", "{{json .RepoDigests}}")
+            digests = json.loads(raw) if code == 0 and raw.strip() else None
+            self._repo_digests_cache[image_id] = digests
+            manifest['repo_digests'] = digests
+        manifest['image_stale'] = await self.image_stale(image_id)
         self._environments[name] = manifest
 
-    async def finish_invocation(self, record):
+    async def finish_invocation(self, record, *, clean_exit: bool = False):
         if not self.settings.host_controller or not record.get('invocation'):
             return
         name = record['container']
-        from chagent.hostexec import command_worker
-        source = Path(command_worker.__file__).read_text()
-        try:
-            code, output = await self._docker('exec', name, '/app/.venv/bin/python', '-I', '-c', source,
-                                              'stop', record['control_path'], timeout=12)
-            if code:
-                raise RuntimeError(output[-300:])
-        except (OSError, RuntimeError):
-            record['cleanup_confirmed'] = False
-            self._cleanup_pending.add(name)
-            if self.database is not None:
-                async with self.database.connection() as connection:
-                    await connection.execute(
-                        "UPDATE workspace_containers SET cleanup_pending=true WHERE container_name=%s", (name,))
-            raise ContainerCleanupPending('Container cleanup_pending; invocation exit could not be confirmed') from None
+        if not clean_exit:
+            source = _command_worker_source()
+            try:
+                code, output = await self._docker('exec', name, '/app/.venv/bin/python', '-I', '-c', source,
+                                                  'stop', record['control_path'], timeout=12)
+                if code:
+                    raise RuntimeError(output[-300:])
+            except (OSError, RuntimeError):
+                record['cleanup_confirmed'] = False
+                self._cleanup_pending.add(name)
+                self._invalidate_verified(name)
+                if self.database is not None:
+                    async with self.database.connection() as connection:
+                        await connection.execute(
+                            "UPDATE workspace_containers SET cleanup_pending=true WHERE container_name=%s", (name,))
+                raise ContainerCleanupPending('Container cleanup_pending; invocation exit could not be confirmed') from None
         if self.database is not None:
             async with self.database.connection() as connection:
                 await connection.execute(
                     "UPDATE container_invocations SET cleanup_confirmed=true WHERE invocation=%s AND container_name=%s",
                     (UUID(record['invocation']), name))
         record['cleanup_confirmed'] = True
+
+    async def run_in_daemon(
+        self,
+        argv: Sequence[str],
+        workspace: Path,
+        *,
+        owner,
+        workdir: Path | None = None,
+        timeout_seconds: float | None = None,
+        on_chunk,
+        signal: asyncio.Event | None = None,
+    ):
+        """Run a one-shot command through the container's persistent daemon.
+
+        Returns ``(DaemonExecResult, sandbox_record)`` on success, or ``None``
+        if the daemon could not be started before execution (caller should fall
+        back to ``wrap``). Never returns ``None`` after a command has started.
+        """
+        from chagent.hostexec.daemon_client import ContainerDaemonClient, DaemonUnavailableError
+
+        policy = self.policy(workspace, owner=owner)
+        if not policy.containerized:
+            raise PermissionError("Command execution requires the container boundary")
+        if owner is None:
+            raise ValueError("Container command requires a run owner")
+        owner_key = str(owner)
+        name = self.container_name(policy.workspace)
+        verified = self._verified_runs.get(owner_key)
+        if not (verified == (name, policy.workspace) and name not in self._cleanup_pending
+                and name in self._environments):
+            async with self._lease_lock(name):
+                self._run_containers[owner_key] = name
+            try:
+                name = await self.ensure_container(policy.workspace)
+                async with self._lease_lock(name):
+                    self._run_containers[owner_key] = name
+                self._verified_runs[owner_key] = (name, policy.workspace)
+            except BaseException:
+                async with self._lease_lock(name):
+                    self._run_containers.pop(owner_key, None)
+                self._verified_runs.pop(owner_key, None)
+                raise
+        cwd = validate_workspace(workdir or policy.workspace)
+        if cwd != policy.workspace and not cwd.is_relative_to(policy.workspace):
+            raise PermissionError("Command directory is outside workspace")
+        client = self._daemons.get(name)
+        if client is None:
+            client = ContainerDaemonClient.for_container(name)
+            self._daemons[name] = client
+        try:
+            await client.ensure_started()
+        except DaemonUnavailableError:
+            await self._close_daemon(name)
+            return None
+
+        scratch = f"/tmp/chagent-run-{owner}"
+        invocation = uuid4().hex
+        control = f"{scratch}/calls/{invocation}"
+        sandbox_record = {
+            **self.record(policy), "container": name, "invocation": invocation,
+            "control_path": control, "environment": self._environments.get(name),
+        }
+        if self.database is not None:
+            async with self.database.connection() as connection:
+                await connection.execute(
+                    "INSERT INTO container_invocations (invocation,container_name,run_id,control_path,environment) "
+                    "VALUES (%s,%s,%s,%s,%s::jsonb)",
+                    (UUID(invocation), name, owner, control, json.dumps(self._environments[name])))
+        env = {
+            "PATH": "/app/.venv/bin:/usr/local/bin:/usr/bin:/bin",
+            "HOME": scratch,
+            "TMPDIR": scratch,
+            "PYTHONPATH": str(policy.workspace),
+            "LANG": "C.UTF-8",
+        }
+        try:
+            result = await client.run(
+                invocation=invocation,
+                argv=argv,
+                cwd=str(cwd),
+                env=env,
+                control=control,
+                timeout_seconds=float(timeout_seconds or 600),
+                on_chunk=on_chunk,
+                signal=signal,
+            )
+        except BaseException:
+            if isinstance(sys.exc_info()[1], DaemonUnavailableError):
+                await self._close_daemon(name)
+            await self.finish_invocation(sandbox_record, clean_exit=False)
+            raise
+        await self.finish_invocation(sandbox_record, clean_exit=result.cleanup_confirmed)
+        return result, sandbox_record
 
 
     async def support(self, policy: SandboxPolicy) -> SandboxSupport:
@@ -407,6 +558,7 @@ class Sandbox:
             raise OSError("Could not remove run scratch: " + output[-200:])
         async with self._lease_lock(name):
             self._run_containers.pop(str(owner), None)
+            self._verified_runs.pop(str(owner), None)
 
     async def _remove_container(self, name: str, failure: str) -> None:
         """Delete a container; absence afterwards is the success condition.
@@ -415,6 +567,8 @@ class Sandbox:
         "no such container" or "removal already in progress", and neither is a
         failure of its own cycle. Only a container that survives the wait is.
         """
+        self._invalidate_verified(name)
+        await self._close_daemon(name)
         code, output = await self._docker("rm", "-f", name)
         if code == 0:
             return
@@ -554,6 +708,7 @@ class Sandbox:
                     if await self._site_worker_running(name):
                         continue
                     if details.get("State", {}).get("Running"):
+                        await self._close_daemon(name)
                         code, processes = await self._docker("top", name)
                         if code or len(processes.splitlines()) > 2:
                             continue
@@ -642,6 +797,7 @@ class Sandbox:
                                     continue
                             except ValueError:
                                 continue
+                        await self._close_daemon(name)
                         code, processes = await self._docker("top", name)
                         if code or len(processes.splitlines()) > 2:
                             # The managed base container has only sleep infinity.
@@ -678,4 +834,11 @@ class Sandbox:
         return items
 
     def close(self) -> None:
-        pass
+        for client in list(self._daemons.values()):
+            process = getattr(client, "_process", None)
+            if process is not None and process.returncode is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+        self._daemons.clear()

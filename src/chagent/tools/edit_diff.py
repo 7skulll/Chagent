@@ -155,6 +155,10 @@ def _score_windows(normalized: list[str], target: list[str], starts) -> tuple[in
     best_index, best_score = -1, 0.0
     for start in starts:
         matcher.set_seq2("\n".join(normalized[start:start + count]))
+        # Upper-bound pruning: both real_quick_ratio() (O(1)) and quick_ratio()
+        # (O(n)) are guaranteed >= ratio(), skipping almost all quadratic passes.
+        if matcher.real_quick_ratio() <= best_score or matcher.quick_ratio() <= best_score:
+            continue
         score = matcher.ratio()
         if score > best_score:
             best_index, best_score = start, score

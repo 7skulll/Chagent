@@ -246,7 +246,10 @@ def summarize_result(root, plan):
         and candidate is not None
         and raw["exception_info"] is None
         and raw["verifier_result"] is not None
-        and candidate["end_reason"] == "model_stop"
+        and (
+            candidate["end_reason"] == "model_stop"
+            or (plan["client"] == "live" and candidate.get("budget_handoff") is True)
+        )
         and not candidate["execution"]["command_outcome_unknown"]
     )
     return {

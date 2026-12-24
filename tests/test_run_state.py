@@ -101,6 +101,62 @@ class RunStateTests(unittest.IsolatedAsyncioTestCase):
         self.runner.context_manager.prepare = prepare
         return states
 
+    async def test_unified_repair_rechecks_real_failure_before_reporting(self):
+        """A scripted client exercises real tools, storage and turn advice."""
+        from chagent.domain.messages import TextContent, ToolResultMessage
+
+        root = Path(self.temporary.name)
+        source = root / "pricing.py"
+        source.write_text("def discount(total):\n    return total > 100\n")
+        (root / "test_pricing.py").write_text(
+            "from pricing import discount\nimport unittest\n"
+            "class Tier(unittest.TestCase):\n"
+            "    def test_boundary(self): self.assertTrue(discount(100))\n")
+        requests = []
+
+        class RepairClient(FakeModelClient):
+            async def stream(self, request):
+                requests.append(deepcopy(request))
+                partial = AssistantMessage([], "fake", "test", "test", 0, "pending")
+                yield StartEvent(partial)
+                last = last_request_message(request.messages)
+                if isinstance(last, UserMessage):
+                    content = [ToolCall("read", "read_file", {"path": "pricing.py"}),
+                               ToolCall("before", "run_tests", {"suite": "unittest"})]
+                elif last.tool_name == "run_tests" and last.is_error:
+                    content = [ToolCall("fix", "edit_file", {"path": "pricing.py", "edits": [
+                        {"old_text": "total > 100", "new_text": "total >= 100"}]})]
+                elif last.tool_name == "edit_file":
+                    content = [ToolCall("after", "run_tests", {"suite": "unittest"})]
+                else:
+                    content = [TextContent("done")]
+                reason = "toolUse" if isinstance(content[0], ToolCall) else "stop"
+                yield DoneEvent(reason, AssistantMessage(content, "fake", "test", "test", 1, reason))
+
+        # Use the diagnostic executor with a disposable local fixture. Enable
+        # the same prompt mode as the web app without requiring Docker.
+        runner = create_demo_runner(self.database, allow_host_commands=True, max_turns=6,
+                                    memory_policy=MemoryPolicy(enabled=False))
+        runner.unified = True
+        runner.client = RepairClient()
+        result = await runner.run(self.session, "Repair the boundary and verify it")
+        self.assertEqual(result.end_reason, "model_stop")
+        self.assertEqual(len(requests), 4)
+        prefix = requests[0].messages[0]
+        self.assertIn("plan dependencies", prefix.text())
+        self.assertTrue(all(request.messages[0] == prefix for request in requests))
+        notes = [request.messages[-1].content for request in requests[1:]]
+        self.assertIn("Diagnose the failing check", notes[0])
+        self.assertIn("Recheck the failed suite", notes[1])
+        self.assertIn("scope tested", notes[2])
+        history = await runner.conversations.messages(self.session)
+        checks = [item.message for item in history if isinstance(item.message, ToolResultMessage)
+                  and item.message.tool_name == "run_tests"]
+        self.assertEqual([item.details["exit_code"] for item in checks], [1, 0])
+        self.assertEqual(checks[-1].details["counts"]["passed"], 1)
+        self.assertIn("total >= 100", source.read_text())
+        self.assertEqual(sum(isinstance(item.message, UserMessage) for item in history), 1)
+
     async def test_natural_ending_matches_result_database_and_event(self):
         result = await self.runner.run(self.session, "hello")
         self.assertEqual(result.end_reason, "model_stop")

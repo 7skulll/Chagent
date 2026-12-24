@@ -123,10 +123,14 @@ def main():
         expired = False
         try:
             while child.poll() is None and not stopped:
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     expired = True
                     break
-                time.sleep(.02)
+                try:
+                    child.wait(timeout=min(0.1, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
         finally:
             terminate_children()
         code = child.poll()

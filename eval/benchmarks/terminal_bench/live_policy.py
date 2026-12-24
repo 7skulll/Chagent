@@ -3,6 +3,7 @@
 from contextlib import aclosing
 from dataclasses import asdict
 
+from chagent.agent.runner import RunExecutionError
 from chagent.models.settings import ModelSettings
 from eval.budgets import BudgetClient, BudgetExceeded
 from eval.manifests import prompt_material, sha256_json
@@ -29,7 +30,7 @@ MODEL_SETTINGS = {
 }
 BUDGET = {
     "max_turns": 6,
-    "max_tool_calls": 5,
+    "max_tool_calls": 8,
     "total_cost_usd": 0.04,
     "wall_seconds": 180,
 }
@@ -49,11 +50,36 @@ def protocol():
             "Frozen budget cannot cover all maximum request reservations"
         )
     return {
+        "revision": "tb23-budget-handoff-v2",
         "model_settings": MODEL_SETTINGS,
         "pricing": PRICING,
         "budget": BUDGET,
         "max_request_usd": ceiling,
     }
+
+
+def can_grade_budget_stop(error, guard, execution):
+    """A denied batch has no in-flight tool side effects to hand over."""
+    quota_stop = isinstance(error.__cause__, BudgetExceeded) and guard.violation in {
+        "tool call budget exhausted; batch was not executed",
+        "model call budget exhausted",
+        "insufficient remaining trial budget for maximum request cost",
+    }
+    turn_stop = (
+        isinstance(error.__cause__, RunExecutionError)
+        and error.end_reason == "turn_limit"
+        and guard.violation is None
+    )
+    return (
+        (quota_stop or turn_stop)
+        and not guard.unknown_cost
+        and not guard.account.unknown
+        and guard.model_calls > 0
+        and guard.usage_calls == guard.model_calls
+        and guard.spent <= guard.trial_cap
+        and execution.released
+        and not execution.uncertain
+    )
 
 
 class LiveDiagnosticBudget(BudgetClient):
