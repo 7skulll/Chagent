@@ -12,7 +12,7 @@ from chagent.domain.sessions import Session, TaskState
 from chagent.domain.summaries import SessionSummary
 from chagent.domain.tools import Tool
 from chagent.domain.usage import Usage
-from chagent.tools.context import DeferredTools, FileVersions
+from chagent.tools.context import DeferredTools, FileVersionTracker
 from chagent.tools.registry import ToolRegistry
 
 
@@ -45,7 +45,7 @@ class RunState:
     #: ``ToolContext`` of the run, so ``tool_search`` records into the run state.
     deferred: DeferredTools = field(default_factory=DeferredTools)
     #: Run-scoped SHA-256 digests observed by file tools for automatic locking.
-    file_versions: FileVersions = field(default_factory=FileVersions)
+    file_versions: FileVersionTracker = field(default_factory=FileVersionTracker)
     user_skills: dict | None = None
     loaded_user_skills: set[str] = field(default_factory=set)
     # Facts from earlier runs that ended without a normal stop; loaded once per

@@ -18,7 +18,7 @@ class DeferredTools:
 
 
 @dataclass(slots=True)
-class FileVersions:
+class FileVersionTracker:
     """SHA-256 digests observed by file tools during one run.
 
     Shared by value between ``RunState`` and every ``ToolContext`` of the run
@@ -38,6 +38,10 @@ class FileVersions:
         return self.digests.get(relative_path)
 
 
+#: Backward-compatible alias.
+FileVersions = FileVersionTracker
+
+
 @dataclass(frozen=True, slots=True)
 class ToolContext:
     workspace: Path
@@ -48,7 +52,7 @@ class ToolContext:
     #: Present only when the run declares tools on demand.
     deferred: DeferredTools | None = None
     #: Run-scoped read/write SHA-256 cache for automatic optimistic locking.
-    file_versions: FileVersions = field(default_factory=FileVersions)
+    file_versions: FileVersionTracker = field(default_factory=FileVersionTracker)
     user_skills: dict | None = None
     loaded_user_skills: set[str] = field(default_factory=set)
     #: Controller-owned disposable task binding; absent in the default product profile.

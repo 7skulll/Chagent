@@ -87,7 +87,7 @@ class AgentRunner:
     def __init__(
         self, model: Model, client: ModelClient, context: ContextBuilder,
         tools: ToolExecutor, conversations: ConversationRepository, runs: RunRepository,
-        max_turns: int = 8, timeout: float = 60, wall_timeout: float | None = None,
+        max_turns: int = 48, timeout: float = 60, wall_timeout: float | None = None,
         context_manager: ContextManager | None = None,
         memory_service: MemoryService | None = None,
         max_tool_concurrency: int = 4,
