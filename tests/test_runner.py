@@ -345,6 +345,19 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         async with self.database.connection() as connection:
             cursor = await connection.execute("SELECT id FROM runs WHERE session_id = %s", (self.session,))
             run_id = (await cursor.fetchone())["id"]
+            # With M3-1 streaming prefetch, a read-only tool may start before
+            # queue_tool_calls/start_tool_call commit; wait until the DB row is
+            # running so cancel() exercises the running -> unknown transition.
+            running_row = None
+            for _ in range(200):
+                cursor = await connection.execute(
+                    "SELECT status FROM tool_calls WHERE run_id = %s", (run_id,))
+                row = await cursor.fetchone()
+                if row is not None and row["status"] == "running":
+                    running_row = row
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIsNotNone(running_row, "Tool call did not reach formal 'running' state before cancel")
         with self.assertRaises(RunBusyError):
             await create_demo_runner(self.database).run(self.session, "不能并发")
         self.assertTrue(self.runner.cancel(run_id))

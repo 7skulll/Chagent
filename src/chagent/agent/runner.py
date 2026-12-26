@@ -4,7 +4,8 @@ import asyncio
 import inspect
 import logging
 import json
-from dataclasses import replace
+import os
+from dataclasses import dataclass, field, replace
 import math
 from collections.abc import Callable
 from time import time_ns
@@ -27,17 +28,86 @@ from chagent.domain.messages import AssistantMessage, TextContent, ToolCall, Use
 from chagent.domain.recovery import build_recovery_note
 from chagent.domain.runs import RunEndReason, RunResult
 from chagent.models.base import Model, ModelClient, ModelRequest
-from chagent.models.events import ContentDeltaEvent, DoneEvent, ErrorEvent, StartEvent
+from chagent.models.events import ContentDeltaEvent, DoneEvent, ErrorEvent, StartEvent, ToolCallEndEvent
 from chagent.storage.repositories import ConversationRepository, RunRepository, RunOwnershipLost
 from chagent.tools.executor import ToolExecutor
 from chagent.tools.base import AgentToolResult
 from chagent.tools.context import ToolContext
-from chagent.tools.scheduler import ToolScheduler
+from chagent.tools.scheduler import StreamPrefetcher, ToolScheduler
 from chagent.tools.workspace import WorkspaceFS
-from chagent.workspace_manifest import ManifestCache, snapshot, diff
+from chagent.workspace_manifest import ManifestCache, snapshot, snapshot_incremental, diff
 from chagent.hostexec.network_audit import NetworkAudit
 
 logger = logging.getLogger(__name__)
+
+
+def _incremental_manifest_enabled() -> bool:
+    raw = os.environ.get("CHAGENT_INCREMENTAL_MANIFEST", "true").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _streaming_prefetch_enabled() -> bool:
+    raw = os.environ.get("CHAGENT_STREAMING_PREFETCH", "true").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+@dataclass(slots=True)
+class _ManifestTracker:
+    before_task: asyncio.Task | None = None
+    before: dict | None = None
+    before_recorded: bool = False
+    mutated_paths: set[str] = field(default_factory=set)
+    any_mutation: bool = False
+    needs_full_after: bool = False
+
+
+def _extract_mutated_paths(call: ToolCall, result: AgentToolResult | None) -> tuple[set[str], bool]:
+    """Return (paths, exact) touched by a non-command mutating tool call.
+
+    Returns ``exact=False`` (triggering a full post-run snapshot) whenever a
+    mutating call may have produced implicit filesystem side effects (such as
+    ``apply_patch`` deletions creating ``.chagent/trash/<uuid>/*`` entries,
+    partial multi-file patch failures, or unknown/unverified tool outcomes).
+    """
+    if result is None or result.outcome_unknown:
+        return set(), False
+    details = result.details if isinstance(result.details, dict) else {}
+    if result.is_error:
+        # Refused/invalid calls that never started execution cannot have mutated disk.
+        if details.get("execution_started") is False:
+            return set(), True
+        return set(), False
+    if call.name == "create_directory":
+        # Directory creation creates no regular files; manifest tracks regular files only.
+        return set(), True
+    if call.name == "apply_patch":
+        files = details.get("files")
+        if not isinstance(files, list) or not files:
+            return set(), False
+        paths: set[str] = set()
+        for item in files:
+            if not isinstance(item, dict):
+                return set(), False
+            # Deletions move payloads into .chagent/trash/<uuid>/{metadata.json,payload}.
+            if item.get("action") == "deleted":
+                return set(), False
+            val = item.get("path")
+            if not isinstance(val, str) or not val.strip():
+                return set(), False
+            paths.add(val)
+        return paths, True
+    if call.name in {"write_file", "edit_file", "create_file"}:
+        paths = set()
+        val = details.get("path")
+        if isinstance(val, str) and val.strip():
+            paths.add(val)
+        args = call.arguments if isinstance(call.arguments, dict) else {}
+        arg_path = args.get("path")
+        if isinstance(arg_path, str) and arg_path.strip():
+            paths.add(arg_path)
+        return paths, bool(paths)
+    # Any other mutating tool (e.g., collect_file or custom tool): fall back safely.
+    return set(), False
 
 
 class RunFailedError(RuntimeError):
@@ -136,6 +206,7 @@ class AgentRunner:
         #: this process has stopped serving.
         self._manifest_cache_limit = 4
         self._manifest_after_recorded: set[UUID] = set()
+        self._manifest_trackers: dict[UUID, _ManifestTracker] = {}
         self._network_after_recorded: set[UUID] = set()
 
     def cancel(self, run_id: UUID) -> bool:
@@ -192,7 +263,17 @@ class AgentRunner:
             state = await self._load_state(run_id, session_id)
             self._states[run_id] = state
             manifest_root = state.session.workspace
-            manifest_before = await self._record_manifest_before(run_id, manifest_root)
+            if self.task_execution is None and _incremental_manifest_enabled():
+                tracker = _ManifestTracker(
+                    before_task=asyncio.create_task(
+                        asyncio.to_thread(snapshot, manifest_root, self._manifest_cache(manifest_root)),
+                        name=f"manifest-before-{run_id}",
+                    )
+                )
+                self._manifest_trackers[run_id] = tracker
+                manifest_before = None
+            else:
+                manifest_before = await self._record_manifest_before(run_id, manifest_root)
             if self.sandbox is not None and self.sandbox.settings.host_controller:
                 network_audit = NetworkAudit(self.sandbox, manifest_root, run_id)
                 available = await network_audit.start()
@@ -209,6 +290,29 @@ class AgentRunner:
                 await self.memory_service.on_completed(
                     connection, session_id, run_id, state=state, has_answer=result.message is not None,
                     end_reason=result.end_reason)
+            if self.sandbox is not None and hasattr(self.sandbox, "stop_run_bg"):
+                # Stop container background processes BEFORE final network & manifest audit
+                # so late background side effects cannot escape auditing.
+                stopped_bg, bg_ok = await self.sandbox.stop_run_bg(run_id)
+                if not bg_ok:
+                    await self.runs.event(run_id, "container_bg_cleanup_failed", {
+                        "stopped": stopped_bg, "cleanup_confirmed": False,
+                    })
+                    if network_audit is not None and run_id not in self._network_after_recorded:
+                        await network_audit.stop()
+                        await self.runs.event(run_id, "network_audit_incomplete", {
+                            "reason": "bg_cleanup_unconfirmed",
+                        })
+                        self._network_after_recorded.add(run_id)
+                    if run_id not in self._manifest_after_recorded:
+                        await self.runs.event(run_id, "workspace_manifest_unavailable", {
+                            "phase": "after", "reason": "bg_cleanup_unconfirmed",
+                        })
+                        self._manifest_after_recorded.add(run_id)
+                    raise RunExecutionError(
+                        "Container background process cleanup could not be confirmed",
+                        "execution_error",
+                    )
             await self._record_network_after(run_id, network_audit)
             await self._record_manifest_after(run_id, manifest_root, manifest_before)
             await self.runs.finish(run_id, "completed", end_reason=result.end_reason,
@@ -307,6 +411,11 @@ class AgentRunner:
             self._tasks.pop(run_id, None)
             self._states.pop(run_id, None)
             self._manifest_after_recorded.discard(run_id)
+            tracker = self._manifest_trackers.pop(run_id, None)
+            if tracker is not None and tracker.before_task is not None:
+                if not tracker.before_task.done():
+                    tracker.before_task.cancel()
+                await asyncio.gather(tracker.before_task, return_exceptions=True)
             self._network_after_recorded.discard(run_id)
             if self.context_manager is not None:
                 await self.context_manager.release(run_id)
@@ -360,6 +469,35 @@ class AgentRunner:
         self._manifest_caches[key] = cache
         return cache
 
+    async def _ensure_manifest_before(self, run_id: UUID, root) -> dict | None:
+        """Await the background ``before`` scan and persist its event once."""
+        tracker = self._manifest_trackers.get(run_id)
+        if tracker is None:
+            return None
+        if tracker.before_recorded:
+            return tracker.before
+        task = tracker.before_task
+        tracker.before_task = None
+        try:
+            before = (await task) if task is not None else await asyncio.to_thread(
+                snapshot, root, self._manifest_cache(root))
+            if before is None:
+                await self.runs.event(run_id, "workspace_manifest_unavailable", {"phase": "before"})
+                tracker.before = None
+            else:
+                await self.runs.event(run_id, "workspace_manifest_before", before)
+                tracker.before = before
+        except RunOwnershipLost:
+            raise
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning("Could not inventory workspace before run (%s)", type(error).__name__)
+            await self.runs.event(run_id, "workspace_manifest_error",
+                                  {"phase": "before", "reason": type(error).__name__})
+            tracker.before = None
+        finally:
+            tracker.before_recorded = True
+        return tracker.before
+
     async def _record_manifest_before(self, run_id: UUID, root) -> dict | None:
         try:
             before = (await self.task_execution.snapshot(run_id) if self.task_execution is not None
@@ -378,9 +516,21 @@ class AgentRunner:
     async def _record_manifest_after(self, run_id: UUID, root, before: dict | None) -> None:
         if run_id in self._manifest_after_recorded or root is None:
             return
+        tracker = self._manifest_trackers.get(run_id)
+        if tracker is not None:
+            before = await self._ensure_manifest_before(run_id, root)
         try:
-            after = (await self.task_execution.snapshot(run_id) if self.task_execution is not None
-                     else await asyncio.to_thread(snapshot, root, self._manifest_cache(root)))
+            if self.task_execution is not None:
+                after = await self.task_execution.snapshot(run_id)
+            elif tracker is not None and before is not None and not tracker.any_mutation:
+                # Read-only / Q&A run: skip redundant full-tree scan.
+                after = before
+            elif (tracker is not None and before is not None
+                  and not tracker.needs_full_after and before.get("complete")):
+                after = await asyncio.to_thread(
+                    snapshot_incremental, root, before, tracker.mutated_paths, self._manifest_cache(root))
+            else:
+                after = await asyncio.to_thread(snapshot, root, self._manifest_cache(root))
             if after is None:
                 await self.runs.event(run_id, "workspace_manifest_unavailable", {"phase": "after"})
                 self._manifest_after_recorded.add(run_id)
@@ -415,9 +565,33 @@ class AgentRunner:
         if row is None or row["status"] != "running":
             return
         try:
+            bg_ok = True
+            if self.sandbox is not None and hasattr(self.sandbox, "stop_run_bg"):
+                try:
+                    stopped_bg, bg_ok = await self.sandbox.stop_run_bg(run_id)
+                    if not bg_ok:
+                        await self.runs.event(run_id, "container_bg_cleanup_failed", {
+                            "stopped": stopped_bg, "cleanup_confirmed": False,
+                        })
+                except Exception:
+                    bg_ok = False
+                    logger.warning("Could not stop container background processes before closing run")
             try:
-                await self._record_network_after(run_id, network_audit)
-                await self._record_manifest_after(run_id, manifest_root, manifest_before)
+                if not bg_ok:
+                    if network_audit is not None and run_id not in self._network_after_recorded:
+                        await network_audit.stop()
+                        await self.runs.event(run_id, "network_audit_incomplete", {
+                            "reason": "bg_cleanup_unconfirmed",
+                        })
+                        self._network_after_recorded.add(run_id)
+                    if run_id not in self._manifest_after_recorded:
+                        await self.runs.event(run_id, "workspace_manifest_unavailable", {
+                            "phase": "after", "reason": "bg_cleanup_unconfirmed",
+                        })
+                        self._manifest_after_recorded.add(run_id)
+                else:
+                    await self._record_network_after(run_id, network_audit)
+                    await self._record_manifest_after(run_id, manifest_root, manifest_before)
             except (DatabaseError, PoolTimeout):
                 # An already failed event buffer can still be dropped by finish.
                 # Preserve the original storage failure and terminal run event.
@@ -571,7 +745,13 @@ class AgentRunner:
             self._append_turn_note(built, state.iteration, next_step)
         return built
 
-    async def _model_turn(self, state: RunState, built: BuiltContext) -> tuple[UUID, AssistantMessage]:
+    async def _model_turn(
+        self,
+        state: RunState,
+        built: BuiltContext,
+        *,
+        on_tool_call_end: Callable[[ToolCall], None] | None = None,
+    ) -> tuple[UUID, AssistantMessage]:
         """Leave the active call visible to failure handling until its response commits."""
         session_id, run_id = state.session.id, state.run_id
         model_call_id = await self.runs.start_model_call(run_id, state.iteration, built)
@@ -581,7 +761,7 @@ class AgentRunner:
         built.request.run_id = run_id
         built.request.session_id = session_id
         state.active_model_call_id = model_call_id
-        message = await self._response(run_id, built.request)
+        message = await self._response(run_id, built.request, on_tool_call_end=on_tool_call_end)
         record = await self.runs.save_response(run_id, session_id, model_call_id, message)
         state.append_committed(record)
         state.record_usage(message.usage, after_sequence=record.sequence,
@@ -645,8 +825,60 @@ class AgentRunner:
             WorkspaceFS(state.session.workspace, expected_identity=state.workspace_identity)
             state.iteration = iteration
             built = await self._prepare_turn(state, executor, prompt_mode, plan.next_step if plan else "")
-            model_call_id, message = await self._model_turn(state, built)
-            calls = validated_calls(message)
+            prefetcher = (
+                StreamPrefetcher(
+                    self.scheduler,
+                    context=tool_context,
+                    executor=executor,
+                    translate_workspace=self.task_execution is None,
+                )
+                if _streaming_prefetch_enabled()
+                else None
+            )
+            try:
+                model_call_id, message = await self._model_turn(
+                    state, built,
+                    on_tool_call_end=prefetcher.maybe_start if prefetcher is not None else None,
+                )
+                calls = validated_calls(message)
+                if not calls:
+                    await prefetcher.cancel() if prefetcher is not None else None
+                    prefetcher = None
+                else:
+                    # Disposable task commands already address the remote /workspace.
+                    # Only local tools need virtual paths restored to their host root.
+                    if self.task_execution is None:
+                        from chagent.models.outbound import invocation_to_host
+                        for call in calls:
+                            call.arguments = invocation_to_host(call.arguments, state.session.workspace)
+                    tracker = self._manifest_trackers.get(run_id)
+                    batch_may_mutate = False
+                    if tracker is not None:
+                        for call in calls:
+                            tool = executor.registry.get(call.name)
+                            if tool is None or tool.requires_host_execution:
+                                batch_may_mutate = True
+                                tracker.any_mutation = True
+                                tracker.needs_full_after = True
+                            elif tool.mutates_workspace:
+                                batch_may_mutate = True
+                                tracker.any_mutation = True
+                        if batch_may_mutate:
+                            # Ensure the baseline snapshot finishes before any tool writes.
+                            await self._ensure_manifest_before(run_id, state.session.workspace)
+                    try:
+                        batch = await self.scheduler.execute_batch(
+                            calls, context=tool_context, model_call_id=model_call_id,
+                            executor=executor, on_committed=state.append_committed,
+                            budget=budget, prefetched=prefetcher,
+                        )
+                    except BaseException:
+                        if tracker is not None and batch_may_mutate:
+                            tracker.needs_full_after = True
+                        raise
+            finally:
+                if prefetcher is not None:
+                    await prefetcher.cancel()
             if not calls:
                 if plan is not None:
                     remaining = self.max_turns - 1 - iteration
@@ -694,15 +926,15 @@ class AgentRunner:
                             continue
                 decision = decide_next_step([])
                 return RunResult(run_id, session_id, message, decision.reason)
-            # Disposable task commands already address the remote /workspace.
-            # Only local tools need virtual paths restored to their host root.
-            if self.task_execution is None:
-                from chagent.models.outbound import invocation_to_host
-                for call in calls:
-                    call.arguments = invocation_to_host(call.arguments, state.session.workspace)
-            batch = await self.scheduler.execute_batch(calls, context=tool_context, model_call_id=model_call_id,
-                                                        executor=executor, on_committed=state.append_committed,
-                                                        budget=budget)
+            if tracker is not None and batch_may_mutate and not tracker.needs_full_after:
+                for call, res in zip(calls, batch.results):
+                    tool = executor.registry.get(call.name)
+                    if tool is not None and tool.mutates_workspace and not tool.requires_host_execution:
+                        paths, exact = _extract_mutated_paths(call, res)
+                        if exact:
+                            tracker.mutated_paths.update(paths)
+                        else:
+                            tracker.needs_full_after = True
             if batch.stalled:
                 # The model was already told the call is unchanged; repeating it
                 # again converts a stalled attempt into an explicit ending.
@@ -714,7 +946,13 @@ class AgentRunner:
                 return RunResult(run_id, session_id, None, decision.reason, batch.messages)
         raise RunExecutionError("Maximum model turns exceeded", "turn_limit")
 
-    async def _response(self, run_id: UUID, request: ModelRequest) -> AssistantMessage:
+    async def _response(
+        self,
+        run_id: UUID,
+        request: ModelRequest,
+        *,
+        on_tool_call_end: Callable[[ToolCall], None] | None = None,
+    ) -> AssistantMessage:
         async def save(delta: str, count: int):
             # Buffered: the provider stream is never gated by a commit. Order is
             # kept because every other write to this run flushes the buffer
@@ -749,6 +987,9 @@ class AgentRunner:
                         final = event.message
                     elif isinstance(event, ContentDeltaEvent) and event.type == "text_delta":
                         await writer.append(event.delta)
+                    elif isinstance(event, ToolCallEndEvent):
+                        if on_tool_call_end is not None:
+                            on_tool_call_end(event.tool_call)
                 if final is None:
                     raise RunExecutionError("Model stream ended without a terminal event", "model_protocol_error")
                 await writer.close()

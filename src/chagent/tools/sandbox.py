@@ -6,6 +6,7 @@ not depend on a particular deployment. No in-process kernel sandbox is applied.
 
 from dataclasses import dataclass
 from contextlib import asynccontextmanager
+from enum import Enum
 from hashlib import sha256
 import asyncio
 import json
@@ -40,6 +41,8 @@ class SandboxSettings:
     writable_workspace: bool = True
     containerized: bool = False
     host_controller: bool = False
+    max_processes: int = 4
+    process_timeout: float = 600.0
 
     def __post_init__(self) -> None:
         if self.mode != "off":
@@ -77,6 +80,63 @@ class ContainerCleanupPending(RuntimeError):
     """Execution may have effects beyond the end of the tool call."""
 
 
+class ContainerPresence(Enum):
+    """Conservative classification of a ``docker inspect`` probe."""
+
+    EXISTS = "exists"
+    ABSENT = "absent"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class ContainerInspectResult:
+    presence: ContainerPresence
+    details: dict | None = None
+    raw: str = ""
+    error: str = ""
+
+
+_DOCKER_TRANSPORT_OR_DAEMON_ERROR_MARKERS = (
+    "cannot connect",
+    "failed to connect",
+    "is the docker daemon running",
+    "permission denied",
+    "dial unix",
+    "dial tcp",
+    "timed out",
+    "context deadline exceeded",
+    "internal server error",
+    "service unavailable",
+    "bad gateway",
+    "connection refused",
+    "connection reset",
+    "broken pipe",
+    "unexpected eof",
+    "docker cli is unavailable",
+)
+
+_DOCKER_ABSENT_PATTERN = re.compile(r"\bno such (?:object|container)(?::\s*([^\s]+))?", re.IGNORECASE)
+
+
+def _is_confirmed_container_absent(output: str, name: str) -> bool:
+    """Return True only when Docker explicitly reports the target container does not exist."""
+    text = (output or "").strip()
+    if not text:
+        return False
+    lower = text.lower()
+    if any(marker in lower for marker in _DOCKER_TRANSPORT_OR_DAEMON_ERROR_MARKERS):
+        return False
+    match = _DOCKER_ABSENT_PATTERN.search(text)
+    if match is None:
+        return False
+    target = match.group(1)
+    if target:
+        cleaned = target.strip("\"'.,;:")
+        if cleaned and cleaned.lower() != name.lower():
+            return False
+    return True
+
+
 class Sandbox:
     """Keep the tool wrapper API while execution is provided by deployment."""
 
@@ -94,7 +154,12 @@ class Sandbox:
         self._image_id_cache: dict[str, tuple[float, str]] = {}
         self._repo_digests_cache: dict[str, list | None] = {}
         self._daemons: dict[str, object] = {}
+        self._container_epochs: dict[str, int] = {}
+        self._bg_runs: dict[str, tuple[str, int, dict[str, dict]]] = {}
+        self._bg_attempted: dict[str, tuple[str, int, set[str]]] = {}
         self.use_daemon: bool = True
+        self.bg_max_per_run: int = settings.max_processes
+        self.bg_wall_timeout: float = settings.process_timeout
         self.image_cache_ttl: float = 30.0
         self.database = None
         self.owner_guard = None
@@ -102,6 +167,20 @@ class Sandbox:
     @property
     def supports_daemon(self) -> bool:
         return self.use_daemon and type(self) is Sandbox and self.settings.host_controller
+
+    @property
+    def supports_bg_processes(self) -> bool:
+        raw = os.environ.get("CHAGENT_CONTAINER_BG_PROCESSES", "true").strip().lower()
+        return self.supports_daemon and raw not in {"0", "false", "off", "no"}
+
+    def _clear_container_bg_state(self, name: str, *, before_epoch: int) -> None:
+        """Purge background-process bookkeeping belonging to a replaced/reaped container epoch."""
+        for owner_key, entry in list(self._bg_runs.items()):
+            if entry[0] == name and entry[1] < before_epoch:
+                self._bg_runs.pop(owner_key, None)
+        for owner_key, entry in list(self._bg_attempted.items()):
+            if entry[0] == name and entry[1] < before_epoch:
+                self._bg_attempted.pop(owner_key, None)
 
     async def _close_daemon(self, name: str) -> None:
         client = self._daemons.pop(name, None)
@@ -159,16 +238,47 @@ class Sandbox:
         self._image_id_cache[image] = (now, current_id)
         return current_id != container_image_id
 
+    async def _inspect_container(self, name: str, *, parse_json: bool = True) -> ContainerInspectResult:
+        """Inspect a container and classify presence conservatively as EXISTS, ABSENT, or UNKNOWN."""
+        fmt = "{{json .}}" if parse_json else "{{.Id}}"
+        try:
+            code, raw = await self._docker("inspect", name, "--format", fmt)
+        except (RuntimeError, OSError, TimeoutError) as error:
+            return ContainerInspectResult(ContainerPresence.UNKNOWN, error=str(error))
+        if code == 0:
+            if not parse_json:
+                text = raw.strip()
+                if text:
+                    return ContainerInspectResult(ContainerPresence.EXISTS, raw=text)
+                return ContainerInspectResult(ContainerPresence.UNKNOWN, raw=raw,
+                                              error="Empty docker inspect output")
+            try:
+                details = json.loads(raw)
+            except ValueError as error:
+                return ContainerInspectResult(ContainerPresence.UNKNOWN, raw=raw,
+                                              error=f"Malformed docker inspect output: {error}")
+            if not isinstance(details, dict):
+                return ContainerInspectResult(ContainerPresence.UNKNOWN, raw=raw,
+                                              error="Unexpected docker inspect payload")
+            return ContainerInspectResult(ContainerPresence.EXISTS, details=details, raw=raw)
+        if _is_confirmed_container_absent(raw, name):
+            return ContainerInspectResult(ContainerPresence.ABSENT, raw=raw, error=raw.strip()[-200:])
+        detail = raw.strip()[-200:] or f"docker inspect exited with status {code}"
+        return ContainerInspectResult(ContainerPresence.UNKNOWN, raw=raw, error=detail)
+
     async def container_detail(self, workspace: Path) -> dict:
         root = validate_workspace(Path(workspace))
         if self.owner_guard is not None:
             self.owner_guard(root)
         name = self.container_name(root)
-        code, raw = await self._docker("inspect", name, "--format", "{{json .}}")
-        if code:
+        inspected = await self._inspect_container(name)
+        if inspected.presence is ContainerPresence.ABSENT:
             return {"container_name": name, "state": "missing", "image_stale": False,
                     "image_id": None, "running": False}
-        details = json.loads(raw)
+        if inspected.presence is ContainerPresence.UNKNOWN:
+            raise RuntimeError(f"Could not inspect workspace container: {inspected.error}")
+        details = inspected.details
+        assert details is not None
         image_id = details.get("Image", "")
         return {"container_name": name,
                 "state": "running" if details.get("State", {}).get("Running") else "stopped",
@@ -182,6 +292,7 @@ class Sandbox:
         if self.owner_guard is not None:
             self.owner_guard(root)
         name = self.container_name(root)
+        old_container_id: str | None = None
         async with self._lease_lock(name):
             if self._site_uses.get(name) or name in self._run_containers.values():
                 raise RuntimeError("Workspace container is in use")
@@ -200,9 +311,13 @@ class Sandbox:
                 image_code, _ = await self._docker("image", "inspect", image, "--format", "{{.Id}}")
                 if image_code:
                     raise RuntimeError("Configured executor image is unavailable")
-                code, raw = await self._docker("inspect", name, "--format", "{{json .}}")
-                if code == 0:
-                    details = json.loads(raw)
+                inspected = await self._inspect_container(name)
+                if inspected.presence is ContainerPresence.UNKNOWN:
+                    raise RuntimeError(f"Could not inspect workspace container before rebuild: {inspected.error}")
+                if inspected.presence is ContainerPresence.EXISTS:
+                    details = inspected.details
+                    assert details is not None
+                    old_container_id = details.get("Id") or None
                     expected_hash = sha256(os.fsencode(root)).hexdigest()
                     mounts = details.get("Mounts") or []
                     if (details.get("Config", {}).get("Labels", {}).get("chagent.workspace") != expected_hash
@@ -212,7 +327,10 @@ class Sandbox:
                     if details.get("State", {}).get("Running") and await self._site_worker_running(name):
                         raise RuntimeError("Stop the website before rebuilding")
                     await self._remove_container(name, "Could not remove old workspace container: ")
+                new_epoch = self._container_epochs.get(name, 0) + 1
+                self._container_epochs[name] = new_epoch
                 self._cleanup_pending.discard(name)
+                self._clear_container_bg_state(name, before_epoch=new_epoch)
                 self._image_id_cache.clear()
                 self._invalidate_verified(name)
                 async with database.connection() as connection:
@@ -220,7 +338,12 @@ class Sandbox:
                         "UPDATE container_invocations SET cleanup_confirmed=true WHERE container_name=%s", (name,))
                     await connection.execute("UPDATE workspace_containers SET state='reaped',cleanup_pending=false WHERE workspace_id=%s",
                                              (workspace_id,))
-        return await self.ensure_container(root)
+        rebuilt = await self.ensure_container(root)
+        if old_container_id is not None:
+            new_container_id = (self._environments.get(rebuilt) or {}).get("container_id")
+            if new_container_id == old_container_id:
+                raise RuntimeError("Rebuilt workspace container unexpectedly reused the previous container ID")
+        return rebuilt
 
     @classmethod
     def from_settings(cls, settings) -> "Sandbox":
@@ -230,6 +353,8 @@ class Sandbox:
             writable_workspace=settings.sandbox_writable,
             containerized=settings.axes.boundary == "container",
             host_controller=settings.execution_profile == "host-controller",
+            max_processes=getattr(settings, "max_processes", 4),
+            process_timeout=getattr(settings, "process_timeout", 600.0),
         ))
 
     def policy(self, workspace: Path, *, owner=None) -> SandboxPolicy:
@@ -280,6 +405,8 @@ class Sandbox:
         name = self.container_name(root)
         lock = self._locks.setdefault(name, asyncio.Lock())
         async with lock:
+            if name in self._cleanup_pending and not allow_cleanup_pending:
+                raise RuntimeError("Container cleanup_pending; explicitly rebuild after stopping active work")
             if self.database is not None:
                 async with self.database.connection() as connection:
                     cursor = await connection.execute(
@@ -293,9 +420,12 @@ class Sandbox:
                         "AND r.status NOT IN ('queued','running') LIMIT 1", (name,))
                     if await cursor.fetchone() and not allow_cleanup_pending:
                         raise RuntimeError("Container cleanup_pending; unfinished invocation from a terminal run")
-            status, output = await self._docker("inspect", name, "--format", "{{json .}}")
-            if status == 0:
-                details = json.loads(output)
+            inspected = await self._inspect_container(name)
+            if inspected.presence is ContainerPresence.UNKNOWN:
+                raise RuntimeError(f"Could not inspect workspace container: {inspected.error}")
+            if inspected.presence is ContainerPresence.EXISTS:
+                details = inspected.details
+                assert details is not None
                 differences = self.container_policy.differences(details, root,
                     os.environ.get("CHAGENT_EXECUTOR_IMAGE", "chagent:local"))
                 if differences:
@@ -318,10 +448,10 @@ class Sandbox:
                 *self.container_policy.create_args(root, image), timeout=60)
             if code:
                 raise RuntimeError("Could not create workspace container: " + message[-400:])
-            code, raw = await self._docker("inspect", name, "--format", "{{json .}}")
-            if code:
-                raise RuntimeError("Could not inspect new workspace container")
-            details = json.loads(raw)
+            created = await self._inspect_container(name)
+            if created.presence is not ContainerPresence.EXISTS or created.details is None:
+                raise RuntimeError(f"Could not inspect new workspace container: {created.error}")
+            details = created.details
             differences = self.container_policy.differences(details, root, image)
             if differences:
                 raise RuntimeError("New workspace container violates policy: " + ", ".join(differences))
@@ -520,6 +650,268 @@ class Sandbox:
         await self.finish_invocation(sandbox_record, clean_exit=result.cleanup_confirmed)
         return result, sandbox_record
 
+    async def start_bg_in_daemon(
+        self,
+        argv: Sequence[str],
+        workspace: Path,
+        *,
+        owner,
+        command: str,
+        workdir: Path | None = None,
+        timeout_seconds: float | None = None,
+        max_output_bytes: int = 1_048_576,
+    ) -> tuple[str, dict]:
+        """Start a run-scoped temporary background process inside the workspace container daemon."""
+        from chagent.hostexec.daemon_client import ContainerDaemonClient, DaemonUnavailableError
+
+        if not self.supports_bg_processes:
+            raise ValueError("Container background processes are disabled")
+        if owner is None:
+            raise PermissionError("Background processes belong to a run")
+        policy = self.policy(workspace, owner=owner)
+        owner_key = str(owner)
+        name = self.container_name(policy.workspace)
+        verified = self._verified_runs.get(owner_key)
+        if not (verified == (name, policy.workspace) and name not in self._cleanup_pending
+                and name in self._environments):
+            async with self._lease_lock(name):
+                self._run_containers[owner_key] = name
+            try:
+                name = await self.ensure_container(policy.workspace)
+                async with self._lease_lock(name):
+                    self._run_containers[owner_key] = name
+                self._verified_runs[owner_key] = (name, policy.workspace)
+            except BaseException:
+                async with self._lease_lock(name):
+                    self._run_containers.pop(owner_key, None)
+                self._verified_runs.pop(owner_key, None)
+                raise
+        cwd = validate_workspace(workdir or policy.workspace)
+        if cwd != policy.workspace and not cwd.is_relative_to(policy.workspace):
+            raise PermissionError("Command directory is outside workspace")
+
+        client = self._daemons.get(name)
+        if client is None:
+            client = ContainerDaemonClient.for_container(name)
+            self._daemons[name] = client
+        try:
+            await client.ensure_started()
+        except DaemonUnavailableError as error:
+            await self._close_daemon(name)
+            raise RuntimeError("Container command daemon is unavailable for background processes") from error
+
+        # Refresh live state before checking quota so naturally exited processes
+        # release their slots without requiring an explicit process(action='read').
+        await self.sync_bg_for_run(owner)
+        existing = self._bg_runs.get(owner_key)
+        if existing is not None:
+            _, _, meta_map = existing
+            live_ids = [pid for pid, meta in meta_map.items() if meta.get("running", True)]
+            if len(live_ids) >= self.bg_max_per_run:
+                raise RuntimeError(
+                    f"This run already has {len(live_ids)} container background processes "
+                    f"({', '.join(live_ids)}); stop one with process(action='stop') first"
+                )
+
+        scratch = f"/tmp/chagent-run-{owner}"
+        env = {
+            "PATH": "/app/.venv/bin:/usr/local/bin:/usr/bin:/bin",
+            "HOME": scratch,
+            "TMPDIR": scratch,
+            "PYTHONPATH": str(policy.workspace),
+            "LANG": "C.UTF-8",
+        }
+        process_id = "bg-" + uuid4().hex[:8]
+        daemon_inst = getattr(client, "instance_id", None)
+        if daemon_inst is None:
+            raise RuntimeError("Container command daemon has no active instance identity")
+        epoch = self._container_epochs.get(name, 0)
+        # Register BEFORE sending start_bg RPC so cancellation, timeout, or
+        # transport failure mid-handshake still forces run_id cleanup on release().
+        prev = self._bg_attempted.get(owner_key)
+        if prev is not None and prev[0] == name and prev[1] == epoch:
+            prev_instances = prev[2]
+        else:
+            prev_instances = set()
+        prev_instances.add(daemon_inst)
+        self._bg_attempted[owner_key] = (name, epoch, prev_instances)
+        existing_bg = self._bg_runs.get(owner_key)
+        if existing_bg is not None and existing_bg[0] == name and existing_bg[1] == epoch:
+            meta_map = existing_bg[2]
+        else:
+            meta_map = {}
+            self._bg_runs[owner_key] = (name, epoch, meta_map)
+        meta_map[process_id] = {
+            "process_id": process_id,
+            "command": command,
+            "cwd": str(cwd),
+            "started": monotonic(),
+            "running": True,
+            "daemon_instance_id": daemon_inst,
+        }
+        try:
+            await client.start_bg(
+                process_id=process_id,
+                run_id=owner_key,
+                argv=argv,
+                cwd=str(cwd),
+                env=env,
+                control=f"{scratch}/bg/{process_id}",
+                timeout_seconds=float(timeout_seconds or self.bg_wall_timeout),
+                max_output_bytes=max_output_bytes,
+            )
+        except BaseException as error:
+            if isinstance(error, DaemonUnavailableError):
+                await self._close_daemon(name)
+            # Only drop the local entry when the daemon explicitly reported a
+            # pre-spawn OSError; on cancel/timeout/disconnect the remote child
+            # may already be running and MUST be cleaned by stop_run_bg().
+            if isinstance(error, RuntimeError) and not isinstance(error, DaemonUnavailableError) and str(error).startswith(("OSError:", "FileNotFoundError:", "PermissionError:")):
+                meta_map.pop(process_id, None)
+            raise
+        sandbox_record = {
+            **self.record(policy), "container": name, "process_id": process_id,
+            "environment": self._environments.get(name),
+        }
+        return process_id, sandbox_record
+
+    def list_bg_for_run(self, owner) -> list[dict]:
+        entry = self._bg_runs.get(str(owner))
+        if entry is None:
+            return []
+        _, _, meta_map = entry
+        return [dict(meta) for meta in meta_map.values()]
+
+    async def sync_bg_for_run(self, owner) -> list[dict]:
+        """Refresh live process status from the container daemon for quota and list accuracy."""
+        owner_key = str(owner)
+        entry = self._bg_runs.get(owner_key)
+        if entry is None:
+            return []
+        name, epoch, meta_map = entry
+        if epoch < self._container_epochs.get(name, 0):
+            self._bg_runs.pop(owner_key, None)
+            return []
+        client = self._daemons.get(name)
+        if client is not None and client.alive:
+            try:
+                remote = await client.list_bg(run_id=owner_key)
+                by_id = {item["id"]: item for item in remote}
+                for pid, meta in meta_map.items():
+                    info = by_id.get(pid)
+                    if info is not None:
+                        meta["running"] = bool(info.get("running", False))
+                        meta["exit_code"] = info.get("exit_code")
+                        meta["timed_out"] = bool(info.get("timed_out", False))
+                        meta["stopped"] = bool(info.get("stopped", False))
+                        meta["cursor"] = int(info.get("cursor", meta.get("cursor", 0)))
+                        meta["dropped"] = int(info.get("dropped", meta.get("dropped", 0)))
+            except (TimeoutError, RuntimeError, OSError):
+                pass
+        return [dict(meta) for meta in meta_map.values()]
+
+    def has_bg_process(self, process_id: str, owner) -> bool:
+        entry = self._bg_runs.get(str(owner))
+        return entry is not None and process_id in entry[2]
+
+    async def read_bg_in_daemon(self, process_id: str, owner, *, since: int = 0, wait_ms: int = 0):
+        owner_key = str(owner)
+        entry = self._bg_runs.get(owner_key)
+        if entry is None or process_id not in entry[2]:
+            raise LookupError(f"No container background process '{process_id}' in this run")
+        name, _, meta_map = entry
+        client = self._daemons.get(name)
+        if client is None or not client.alive:
+            raise RuntimeError("Container command daemon is no longer running")
+        res = await client.read_bg(process_id=process_id, run_id=owner_key, since=since, wait_ms=wait_ms)
+        meta_map[process_id]["running"] = res.running
+        meta_map[process_id]["exit_code"] = res.exit_code
+        meta_map[process_id]["cursor"] = res.cursor
+        return res, dict(meta_map[process_id])
+
+    async def stop_bg_in_daemon(self, process_id: str, owner):
+        owner_key = str(owner)
+        entry = self._bg_runs.get(owner_key)
+        if entry is None or process_id not in entry[2]:
+            raise LookupError(f"No container background process '{process_id}' in this run")
+        name, _, meta_map = entry
+        client = self._daemons.get(name)
+        if client is None or not client.alive:
+            meta_map[process_id]["running"] = False
+            raise RuntimeError("Container command daemon is no longer running")
+        res = await client.stop_bg(process_id=process_id, run_id=owner_key)
+        meta_map[process_id]["running"] = False
+        meta_map[process_id]["exit_code"] = res.exit_code
+        meta_map[process_id]["cursor"] = res.cursor
+        if not res.cleanup_confirmed:
+            await self._mark_cleanup_pending(name)
+        return res, dict(meta_map[process_id])
+
+    async def _mark_cleanup_pending(self, name: str) -> None:
+        self._cleanup_pending.add(name)
+        if self.database is not None:
+            try:
+                async with self.database.connection() as connection:
+                    await connection.execute(
+                        "UPDATE workspace_containers SET cleanup_pending=true WHERE container_name=%s",
+                        (name,),
+                    )
+            except Exception:
+                pass
+
+    async def stop_run_bg(self, owner) -> tuple[int, bool]:
+        """Idempotently stop all container background processes owned by ``owner``.
+
+        Never reports ``cleanup_confirmed=True`` when a background process may
+        have been started on a daemon instance that has since died/restarted,
+        or when the daemon is unreachable or fails to confirm exit. Stale calls
+        for a container epoch that has already been rebuilt/reaped are no-ops so
+        they cannot taint the replacement container.
+        """
+        owner_key = str(owner)
+        entry = self._bg_runs.get(owner_key)
+        attempted = self._bg_attempted.get(owner_key)
+        if entry is None and attempted is None:
+            return 0, True
+        name = entry[0] if entry is not None else attempted[0]
+        recorded_epoch = entry[1] if entry is not None else attempted[1]
+        if recorded_epoch < self._container_epochs.get(name, 0):
+            # Old container was already removed/rebuilt: discard stale records
+            # without polluting the new container's cleanup_pending state.
+            self._bg_runs.pop(owner_key, None)
+            self._bg_attempted.pop(owner_key, None)
+            return 0, True
+        recorded_instances = set(attempted[2]) if attempted is not None else set()
+        if entry is not None:
+            for meta in entry[2].values():
+                inst = meta.get("daemon_instance_id")
+                if inst:
+                    recorded_instances.add(inst)
+        client = self._daemons.get(name)
+        if client is None or not client.alive:
+            await self._mark_cleanup_pending(name)
+            return 0, False
+        current_inst = getattr(client, "instance_id", None)
+        instance_mismatch = (
+            current_inst is None
+            or not recorded_instances
+            or any(inst != current_inst for inst in recorded_instances)
+        )
+        try:
+            stopped, ok = await client.stop_run_bg(run_id=owner_key)
+        except (TimeoutError, RuntimeError, OSError):
+            await self._close_daemon(name)
+            await self._mark_cleanup_pending(name)
+            return 0, False
+        if not ok or instance_mismatch:
+            # Even if the new daemon returned (0, True), it cannot confirm that
+            # processes launched by an earlier dead/restarted daemon exited.
+            await self._mark_cleanup_pending(name)
+            return stopped, False
+        self._bg_runs.pop(owner_key, None)
+        self._bg_attempted.pop(owner_key, None)
+        return stopped, True
+
 
     async def support(self, policy: SandboxPolicy) -> SandboxSupport:
         if self.settings.host_controller:
@@ -538,34 +930,46 @@ class Sandbox:
                 "checks": support.checks, "detail": support.detail}
 
     async def release(self, owner) -> None:
-        name = self._run_containers.get(str(owner))
+        owner_key = str(owner)
+        _, bg_ok = await self.stop_run_bg(owner)
+        name = self._run_containers.get(owner_key)
         if name is None:
+            if not bg_ok:
+                raise RuntimeError("Container background process cleanup could not be confirmed")
             return
-        if name in self._cleanup_pending:
-            raise RuntimeError("Container cleanup_pending; run scratch retained")
-        if self.database is not None:
-            async with self.database.connection() as connection:
-                cursor = await connection.execute(
-                    "SELECT invocation,control_path FROM container_invocations "
-                    "WHERE run_id=%s AND NOT cleanup_confirmed", (owner,))
-                outstanding = await cursor.fetchall()
-            for row in outstanding:
-                await self.finish_invocation({'container': name, 'invocation': str(row['invocation']),
-                                              'control_path': row['control_path']})
-        path = f"/tmp/chagent-run-{owner}"
-        code, output = await self._docker("exec", name, "rm", "-rf", "--", path)
-        if code:
-            raise OSError("Could not remove run scratch: " + output[-200:])
-        async with self._lease_lock(name):
-            self._run_containers.pop(str(owner), None)
-            self._verified_runs.pop(str(owner), None)
+        try:
+            if not bg_ok or name in self._cleanup_pending:
+                await self._mark_cleanup_pending(name)
+                raise RuntimeError("Container cleanup_pending; run scratch retained")
+            if self.database is not None:
+                async with self.database.connection() as connection:
+                    cursor = await connection.execute(
+                        "SELECT invocation,control_path FROM container_invocations "
+                        "WHERE run_id=%s AND NOT cleanup_confirmed", (owner,))
+                    outstanding = await cursor.fetchall()
+                for row in outstanding:
+                    await self.finish_invocation({'container': name, 'invocation': str(row['invocation']),
+                                                  'control_path': row['control_path']})
+            path = f"/tmp/chagent-run-{owner}"
+            code, output = await self._docker("exec", name, "rm", "-rf", "--", path)
+            if code:
+                raise OSError("Could not remove run scratch: " + output[-200:])
+        finally:
+            # Release this terminal run's active lease regardless of cleanup outcome.
+            # Container isolation is enforced by _cleanup_pending / DB cleanup_pending,
+            # so explicit rebuild_container() and reap_idle_containers() remain unblocked
+            # once no real active run holds the container.
+            async with self._lease_lock(name):
+                self._run_containers.pop(owner_key, None)
+                self._verified_runs.pop(owner_key, None)
 
     async def _remove_container(self, name: str, failure: str) -> None:
-        """Delete a container; absence afterwards is the success condition.
+        """Delete a container; confirmed absence afterwards is the success condition.
 
         Two controllers share one Docker daemon. The loser of a race sees either
         "no such container" or "removal already in progress", and neither is a
-        failure of its own cycle. Only a container that survives the wait is.
+        failure of its own cycle. An unconfirmable inspect (daemon unreachable,
+        permission error, timeout) must NEVER be treated as confirmed absence.
         """
         self._invalidate_verified(name)
         await self._close_daemon(name)
@@ -573,9 +977,11 @@ class Sandbox:
         if code == 0:
             return
         for _ in range(10):
-            status, _ = await self._docker("inspect", name, "--format", "{{.Id}}")
-            if status != 0:
+            inspected = await self._inspect_container(name, parse_json=False)
+            if inspected.presence is ContainerPresence.ABSENT:
                 return
+            if inspected.presence is ContainerPresence.UNKNOWN:
+                raise RuntimeError(failure + (inspected.error or output[-200:]))
             await asyncio.sleep(0.2)
         raise RuntimeError(failure + output[-200:])
 
@@ -675,6 +1081,7 @@ class Sandbox:
                     async with database.connection() as connection:
                         cursor = await connection.execute(
                             "SELECT c.last_used_at < now() - make_interval(secs => %s) AS expired, "
+                            "c.cleanup_pending, "
                             "EXISTS (SELECT 1 FROM runs r JOIN sessions s ON s.id=r.session_id "
                             "WHERE s.workspace_id=c.workspace_id AND r.status IN ('queued','running')) AS active_run, "
                             "EXISTS (SELECT 1 FROM workspace_services ws WHERE ws.workspace_id=c.workspace_id "
@@ -690,14 +1097,25 @@ class Sandbox:
                         continue
                     if (stat.st_dev, stat.st_ino) != (row["device"], row["inode"]):
                         continue
-                    code, output = await self._docker("inspect", name, "--format", "{{json .}}")
-                    if code:
-                        # Externally removed: reconcile the database, no Docker deletion.
-                        async with database.connection() as connection:
-                            await connection.execute("UPDATE workspace_containers SET state='reaped' WHERE workspace_id=%s",
-                                                     (row["workspace_id"],))
+                    inspected = await self._inspect_container(name)
+                    if inspected.presence is ContainerPresence.UNKNOWN:
+                        # Conservative: never clear isolation or mark reaped when Docker state is unknown.
                         continue
-                    details = json.loads(output)
+                    if inspected.presence is ContainerPresence.ABSENT:
+                        # Externally removed: reconcile the database, no Docker deletion.
+                        new_epoch = self._container_epochs.get(name, 0) + 1
+                        self._container_epochs[name] = new_epoch
+                        self._cleanup_pending.discard(name)
+                        self._clear_container_bg_state(name, before_epoch=new_epoch)
+                        async with database.connection() as connection:
+                            await connection.execute(
+                                "UPDATE container_invocations SET cleanup_confirmed=true WHERE container_name=%s", (name,))
+                            await connection.execute(
+                                "UPDATE workspace_containers SET state='reaped',cleanup_pending=false WHERE workspace_id=%s",
+                                (row["workspace_id"],))
+                        continue
+                    details = inspected.details
+                    assert details is not None
                     expected_hash = sha256(os.fsencode(root)).hexdigest()
                     mounts = details.get("Mounts") or []
                     if (details.get("Config", {}).get("Labels", {}).get("chagent.workspace") != expected_hash
@@ -707,15 +1125,24 @@ class Sandbox:
                         continue
                     if await self._site_worker_running(name):
                         continue
+                    is_pending = bool(guard.get("cleanup_pending")) or name in self._cleanup_pending
                     if details.get("State", {}).get("Running"):
                         await self._close_daemon(name)
-                        code, processes = await self._docker("top", name)
-                        if code or len(processes.splitlines()) > 2:
-                            continue
+                        if not is_pending:
+                            code, processes = await self._docker("top", name)
+                            if code or len(processes.splitlines()) > 2:
+                                continue
                     await self._remove_container(name, "Could not reap workspace container: ")
+                    new_epoch = self._container_epochs.get(name, 0) + 1
+                    self._container_epochs[name] = new_epoch
+                    self._cleanup_pending.discard(name)
+                    self._clear_container_bg_state(name, before_epoch=new_epoch)
                     async with database.connection() as connection:
-                        await connection.execute("UPDATE workspace_containers SET state='reaped' WHERE workspace_id=%s",
-                                                 (row["workspace_id"],))
+                        await connection.execute(
+                            "UPDATE container_invocations SET cleanup_confirmed=true WHERE container_name=%s", (name,))
+                        await connection.execute(
+                            "UPDATE workspace_containers SET state='reaped',cleanup_pending=false WHERE workspace_id=%s",
+                            (row["workspace_id"],))
                     reaped += 1
         return reaped
 
@@ -755,10 +1182,10 @@ class Sandbox:
                 if self._site_uses.get(name) or name in self._run_containers.values():
                     continue
                 async with self._locks.setdefault(name, asyncio.Lock()):
-                    code, raw = await self._docker("inspect", name, "--format", "{{json .}}")
-                    if code:
+                    inspected = await self._inspect_container(name)
+                    if inspected.presence is not ContainerPresence.EXISTS or inspected.details is None:
                         continue
-                    details = json.loads(raw)
+                    details = inspected.details
                     mounts = details.get("Mounts") or []
                     binds = [m for m in mounts if m.get("Type") == "bind"]
                     if len(binds) != 1 or len(mounts) != 2 or not any(
@@ -821,10 +1248,10 @@ class Sandbox:
         for name in await self._scoped_container_names(database, output):
             if not re.fullmatch(r"chagent-ws-[0-9a-f]{20}", name):
                 continue
-            code, raw = await self._docker("inspect", name, "--format", "{{json .}}")
-            if code:
+            inspected = await self._inspect_container(name)
+            if inspected.presence is not ContainerPresence.EXISTS or inspected.details is None:
                 continue
-            details = json.loads(raw)
+            details = inspected.details
             label = details.get("Config", {}).get("Labels", {}).get("chagent.workspace", "")
             if not re.fullmatch(r"[0-9a-f]{64}", label) or name != "chagent-ws-" + label[:20]:
                 continue

@@ -76,13 +76,14 @@ flowchart TB
 | **M1 质量地基**（`FileVersionTracker`、写后静态检查、`run_tests`/`process` 常驻声明、120s 超时、`max_turns=48`、测试堆栈提炼） | `tools/context.py`, `post_write_check.py`, `filesystem.py`, `patch.py`, `builtin.py`, `command.py`, `tests_runner.py`, `agent/runner.py`, `config/__init__.py` | 已实现（`fb4369f` + 工作区重命名同步） | `test_m1_quality_foundation.py` + `test_deferred_tools.py`（见本轮自检结果） | **待真实模型对比验收** |
 | **自主评测平台（P0–P4, E1–E4）与 Terminal-Bench（TB0–TB2.3）** | `eval/` | 已实现（P5 未实现） | 离线单测通过；TB2.2 零付费控制为历史验收（`4024f67`） | TB2.3 **未验收**；`core-v2` 历史 `incomplete`；P0/M1 后**待重跑基线** |
 | **M2 编码质量与验收** | `agent/work_plan.py`、`runner.py`、`context/compactor.py`、`context/repo_map.py`、`agent/diff_critic.py` | 已实现，独立审查默认关闭 | [本地专项](TESTING.md#m2-编码质量与验收专项) | 待真实模型对照 |
-| **M3–M4 规划能力** | 未实现 | 待开发 | — | — |
+| **M3 执行效率与并发控制**（流式预执行、端到端路径级写锁与批量 DB 提交、增量/异步工作区清单、容器内 run 级后台进程与异常恢复） | `tools/scheduler.py`、`tools/workspace.py`、`files.py`、`tools/filesystem.py`、`storage/runs.py`、`workspace_manifest.py`、`agent/runner.py`、`hostexec/command_daemon.py`、`hostexec/command_worker.py`、`daemon_client.py`、`tools/sandbox.py`、`tools/command.py`、`tools/processes.py` | 已实现（各开关均支持环境变量回退） | L1 离线 + L2 隔离 PostgreSQL + L3 真实 Docker（`chagent:local`）工程验收全部通过（269 项 M3 专项 + 53 项 L3 零失败零跳过） | **真实模型 A/B 已执行（48 runs，`deepseek-flash`），端到端 P50 降幅 17.6%–22.7% 未达 40% 规划目标（详见 `eval/results/m3-final-acceptance-20261224/REPORT.md`）** |
+| **M4 规划能力** | 未实现（按数据触发） | 待开发 | — | — |
 
 ---
 
 ## 5. 已知工程约束与源码文字差异
 
-1. **宿主主控档 `exec_command` 禁用 `yield_time_ms`**：持久站点需调用 `site`（`action="start"`）。注意 `src/chagent/tools/command.py:75` 的报错提示目前仍写 `"Use site_start for a persistent website..."`，属源码提示滞后（实际注册工具名为 `site`）。
+1. **宿主主控档 `exec_command` 后台进程**：默认通过常驻 `command_daemon.py` 支持 run 级临时后台进程（`yield_time_ms` + `process(list/read/stop)`，`Sandbox.release()` 强制清理并确认退出；关闭 `CHAGENT_CONTAINER_BG_PROCESSES=false` 可回退至禁用）。持久站点仍需调用 `site`（`action="start"`）。
 2. **图片与扫描件未接入模型视觉**：暂不支持 OCR 或 `view_image`。
-3. **写操作全工作区串行**：`FileTool` 写工具目前为 `execution_mode="sequential"`，由 `_WorkspaceGate` 串行执行（计划在 M3-2 细化为路径级锁）。
-4. **工作区清单同步扫描**：`AgentRunner` 在每次 run 前后同步调用 `snapshot` 扫描目录树（计划在 M3-3 增量/异步化）。
+3. **写操作路径级并发锁**：非宿主文件写工具（`write_file`/`edit_file`/`apply_patch`）默认按规范化路径字典序加锁并发执行，同路径按 `call_index` 顺序串行，命令工具仍持全工作区独占锁（可通过 `CHAGENT_PATH_WRITE_LOCKS=false` 回退全工作区串行）。
+4. **工作区清单增量与异步化**：`before` 清单与首轮状态加载并行；纯只读/问答 run 跳过二次全树扫描，文件写 run 增量更新 `ManifestCache`，命令 run 仍执行完整扫描（可通过 `CHAGENT_INCREMENTAL_MANIFEST=false` 回退同步全量扫描）。

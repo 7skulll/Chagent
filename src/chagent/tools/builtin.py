@@ -132,6 +132,8 @@ def create_builtin_registry(*, mode: str, allow_host_commands: bool = False,
             # Useless without a command to attach to, so it follows the same
             # switch instead of appearing in every session.
             registry.register(ProcessTool(processes, allowed_actions=("read", "stop") if readonly_code or not process_stdin else None))
+        elif sandbox is not None and sandbox.settings.host_controller and sandbox.supports_bg_processes:
+            registry.register(ProcessTool(None, sandbox=sandbox, allowed_actions=("list", "read", "stop")))
         if host_exec is not None and containerized:
             registry.register(HostExecTool(*host_exec, artifacts.database if artifacts is not None else None))
         if native_host_exec:

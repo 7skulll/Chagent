@@ -11,7 +11,7 @@ from unittest import TestCase
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from chagent.tools.sandbox import Sandbox, SandboxSettings
+from chagent.tools.sandbox import ContainerPresence, Sandbox, SandboxSettings
 from chagent.tools.site import SiteTool
 from chagent.tools.context import ToolContext
 from chagent.web.workspace_api import workspace_site
@@ -368,4 +368,178 @@ class ContainerLifecycleTests(TestCase):
                 self.assertTrue(await sandbox.image_stale("sha256:other"))
                 self.assertFalse(await sandbox.image_stale("sha256:abc"))
                 self.assertEqual(docker.await_count, 1)
+        asyncio.run(check())
+
+    def test_inspect_container_presence_classification(self):
+        async def check():
+            sandbox = Sandbox(SandboxSettings(containerized=True, host_controller=True))
+            name = "chagent-ws-" + "b" * 20
+
+            # Confirmed absent variants
+            for msg in (
+                f"error: no such object: {name}\n",
+                f"Error: No such object: {name}",
+                f"Error response from daemon: No such container: {name}",
+                "no such object",
+            ):
+                with patch.object(sandbox, "_docker", AsyncMock(return_value=(1, msg))):
+                    res = await sandbox._inspect_container(name)
+                self.assertEqual(res.presence, ContainerPresence.ABSENT, msg)
+
+            # Daemon connection failure, permission error, internal error, empty output, wrong target -> UNKNOWN
+            for msg in (
+                "failed to connect to the docker API at unix:///var/run/docker.sock; connect: no such file or directory",
+                "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+                "permission denied while trying to connect to the Docker daemon socket",
+                "Error response from daemon: Internal Server Error",
+                "error: no such object: chagent-ws-" + "c" * 20,
+                "",
+            ):
+                with patch.object(sandbox, "_docker", AsyncMock(return_value=(1, msg))):
+                    res = await sandbox._inspect_container(name)
+                self.assertEqual(res.presence, ContainerPresence.UNKNOWN, msg)
+
+            # Timeout exception -> UNKNOWN
+            with patch.object(sandbox, "_docker", AsyncMock(side_effect=RuntimeError("Docker operation timed out"))):
+                res = await sandbox._inspect_container(name)
+            self.assertEqual(res.presence, ContainerPresence.UNKNOWN)
+            self.assertIn("timed out", res.error)
+
+            # Confirmed exists
+            with patch.object(sandbox, "_docker", AsyncMock(return_value=(0, json.dumps({"Id": "cid-1"})))):
+                res = await sandbox._inspect_container(name)
+            self.assertEqual(res.presence, ContainerPresence.EXISTS)
+            self.assertEqual(res.details["Id"], "cid-1")
+        asyncio.run(check())
+
+    def test_remove_container_rejects_unknown_inspect_after_rm_failure(self):
+        async def check():
+            sandbox = Sandbox(SandboxSettings(containerized=True, host_controller=True))
+            name = "chagent-ws-" + "d" * 20
+            failure = "Could not remove old workspace container: "
+
+            # rm fails + inspect returns connection error -> MUST raise, never treat as absent.
+            with patch.object(sandbox, "_docker", AsyncMock(side_effect=[
+                (1, "failed to connect to the docker API"),
+                (1, "failed to connect to the docker API at unix:///var/run/docker.sock; connect: no such file or directory"),
+            ])):
+                with self.assertRaisesRegex(RuntimeError, "Could not remove old workspace container"):
+                    await sandbox._remove_container(name, failure)
+
+            # rm fails + inspect times out -> MUST raise.
+            with patch.object(sandbox, "_docker", AsyncMock(side_effect=[
+                (1, "daemon timeout"),
+                RuntimeError("Docker operation timed out"),
+            ])):
+                with self.assertRaisesRegex(RuntimeError, "Could not remove old workspace container"):
+                    await sandbox._remove_container(name, failure)
+
+            # rm fails + inspect returns permission denied -> MUST raise.
+            with patch.object(sandbox, "_docker", AsyncMock(side_effect=[
+                (1, "permission denied"),
+                (1, "permission denied while trying to connect to the Docker daemon socket"),
+            ])):
+                with self.assertRaisesRegex(RuntimeError, "Could not remove old workspace container"):
+                    await sandbox._remove_container(name, failure)
+
+            # rm fails + inspect confirms container absent -> idempotent success.
+            with patch.object(sandbox, "_docker", AsyncMock(side_effect=[
+                (1, f"Error response from daemon: No such container: {name}"),
+                (1, f"error: no such object: {name}"),
+            ])):
+                await sandbox._remove_container(name, failure)
+        asyncio.run(check())
+
+    def test_ensure_and_detail_reject_unknown_inspect_without_misclassifying_absent(self):
+        async def check():
+            sandbox = Sandbox(SandboxSettings(containerized=True, host_controller=True))
+            with TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                with patch.object(sandbox, "_docker", AsyncMock(return_value=(1, "permission denied while trying to connect to the Docker daemon socket"))):
+                    with self.assertRaisesRegex(RuntimeError, "Could not inspect workspace container"):
+                        await sandbox.ensure_container(root)
+                    with self.assertRaisesRegex(RuntimeError, "Could not inspect workspace container"):
+                        await sandbox.container_detail(root)
+        asyncio.run(check())
+
+    def test_rebuild_and_idle_reap_preserve_isolation_on_unknown_inspect(self):
+        async def check():
+            sandbox = Sandbox(SandboxSettings(containerized=True, host_controller=True))
+            with TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                name = sandbox.container_name(root)
+                ws_id = uuid4()
+                stat = root.stat()
+                sandbox._cleanup_pending.add(name)
+                sandbox._container_epochs[name] = 3
+                sandbox._bg_attempted["run-old"] = (name, 3, {"inst-1"})
+                db_updates = []
+
+                class Cursor:
+                    def __init__(self, mode):
+                        self.mode = mode
+                    async def fetchall(self):
+                        return [{"workspace_id": ws_id, "container_name": name,
+                                 "host_path": str(root), "device": stat.st_dev, "inode": stat.st_ino}]
+                    async def fetchone(self):
+                        if self.mode == "rebuild_guard":
+                            return {"active_run": False, "active_site": False}
+                        if self.mode == "reap_guard":
+                            return {"expired": True, "cleanup_pending": True, "active_run": False, "active_site": False}
+                        return None
+
+                class Connection:
+                    async def __aenter__(self): return self
+                    async def __aexit__(self, *args): return None
+                    async def execute(self, stmt, params=None):
+                        if stmt.strip().startswith("UPDATE"):
+                            db_updates.append((stmt, params))
+                        if "AS active_run" in stmt and "AS expired" in stmt:
+                            return Cursor("reap_guard")
+                        if "AS active_run" in stmt:
+                            return Cursor("rebuild_guard")
+                        return Cursor("list")
+
+                class Database:
+                    def connection(self): return Connection()
+
+                db = Database()
+
+                # 1. Idle reap with connection failure -> reaped=0, isolation & epoch & DB untouched.
+                with patch.object(sandbox, "_docker", AsyncMock(return_value=(1, "Cannot connect to the Docker daemon"))):
+                    reaped = await sandbox.reap_idle_containers(db, 60)
+                self.assertEqual(reaped, 0)
+                self.assertIn(name, sandbox._cleanup_pending)
+                self.assertEqual(sandbox._container_epochs[name], 3)
+                self.assertIn("run-old", sandbox._bg_attempted)
+                self.assertEqual(db_updates, [])
+
+                # 2. Explicit rebuild with connection failure -> raises, isolation & epoch & DB untouched.
+                async def rebuild_docker(*args, **kwargs):
+                    if args[:2] == ("image", "inspect"):
+                        return 0, "sha256:img\n"
+                    return 1, "failed to connect to the docker API at unix:///var/run/docker.sock"
+
+                with patch.object(sandbox, "_docker", side_effect=rebuild_docker):
+                    with self.assertRaisesRegex(RuntimeError, "Could not inspect workspace container before rebuild"):
+                        await sandbox.rebuild_container(root, ws_id, db)
+                self.assertIn(name, sandbox._cleanup_pending)
+                self.assertEqual(sandbox._container_epochs[name], 3)
+                self.assertIn("run-old", sandbox._bg_attempted)
+                self.assertEqual(db_updates, [])
+
+                # 3. Confirmed ABSENT -> rebuild idempotently clears isolation and advances epoch.
+                async def absent_docker(*args, **kwargs):
+                    if args[:2] == ("image", "inspect"):
+                        return 0, "sha256:img\n"
+                    return 1, f"error: no such object: {name}"
+
+                with patch.object(sandbox, "_docker", side_effect=absent_docker), \
+                     patch.object(sandbox, "ensure_container", AsyncMock(return_value=name)):
+                    rebuilt = await sandbox.rebuild_container(root, ws_id, db)
+                self.assertEqual(rebuilt, name)
+                self.assertNotIn(name, sandbox._cleanup_pending)
+                self.assertEqual(sandbox._container_epochs[name], 4)
+                self.assertNotIn("run-old", sandbox._bg_attempted)
+                self.assertTrue(any("state='reaped',cleanup_pending=false" in stmt for stmt, _ in db_updates))
         asyncio.run(check())

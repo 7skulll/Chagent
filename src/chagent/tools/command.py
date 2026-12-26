@@ -72,7 +72,9 @@ class ExecCommandTool(AgentTool):
             pass
         cwd = filesystem.root.joinpath(*parts)
         if self.sandbox is not None and self.sandbox.settings.host_controller and "yield_time_ms" in params:
-            raise ValueError("Use site_start for a persistent website; container commands are one-shot")
+            if not self.sandbox.supports_bg_processes:
+                raise ValueError("Use site_start for a persistent website; container commands are one-shot")
+            return await self._container_bg_session(params, context, filesystem.root, cwd)
         # The profile is built from the resolved root, which is what the kernel
         # matches on; a symlinked workspace (/tmp -> /private/tmp) would
         # otherwise produce a profile that denies even its own directory.
@@ -266,5 +268,49 @@ class ExecCommandTool(AgentTool):
         return AgentToolResult(
             content=[TextContent(head + gap + shown)], details=details,
             is_error=record.timed_out or record.exit_code != 0,
+        )
+
+    async def _container_bg_session(self, params, context: ToolContext, root, cwd) -> AgentToolResult:
+        """Start a run-scoped temporary background process in the workspace container daemon."""
+        if context.run_id is None:
+            raise PermissionError("Session processes belong to a run")
+        started = monotonic()
+        argv = ["/bin/sh", "-c", params["cmd"]]
+        process_id, sandbox_record = await self.sandbox.start_bg_in_daemon(
+            argv, root, owner=context.run_id, command=params["cmd"], workdir=cwd,
+            max_output_bytes=params.get("max_output_chars", 1_048_576),
+        )
+        res, meta = await self.sandbox.read_bg_in_daemon(
+            process_id, context.run_id, since=0, wait_ms=params["yield_time_ms"],
+        )
+        shown = res.output[:PAGE_CHARS]
+        truncated = len(res.output) > PAGE_CHARS
+        next_cursor = res.next_cursor if not truncated else (res.window_start + len(shown.encode("utf-8")))
+        details = {
+            "process_id": process_id, "command": params["cmd"], "cwd": str(cwd),
+            "running": res.running, "exit_code": res.exit_code,
+            "cursor": res.cursor, "dropped": res.dropped,
+            "elapsed_seconds": round(monotonic() - started, 3),
+            "timed_out": res.timed_out, "stopped": res.stopped,
+            "output": shown, "truncated": truncated,
+            "wall_time_seconds": monotonic() - started, "workdir": str(cwd),
+            **({"boundary": sandbox_record} if sandbox_record else {}),
+        }
+        gap = f"[Output before cursor {res.missed} was dropped]\n" if res.missed is not None else ""
+        if res.running:
+            head = (
+                f"Running in container background: process_id={process_id}\n"
+                f"Yielded after {params['yield_time_ms']}ms; the process keeps running until stopped or run end.\n"
+                f"Next: process(action='read', process_id='{process_id}', since={next_cursor}, wait_ms=30000) "
+                "or process(action='stop', process_id='" + process_id + "').\n"
+                "Interactive stdin is disabled.\n"
+            )
+            return AgentToolResult(content=[TextContent(head + gap + shown)], details=details)
+        head = f"Exit code: {res.exit_code}\n"
+        if res.timed_out:
+            head += "[Wall clock expired; process group terminated]\n"
+        return AgentToolResult(
+            content=[TextContent(head + gap + shown)], details=details,
+            is_error=res.timed_out or (res.exit_code is not None and res.exit_code != 0),
         )
 

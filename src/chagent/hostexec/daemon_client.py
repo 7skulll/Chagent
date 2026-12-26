@@ -7,7 +7,9 @@ from contextlib import suppress
 from dataclasses import dataclass
 import json
 from pathlib import Path
+from time import monotonic
 from typing import Sequence
+from uuid import uuid4
 
 _DAEMON_SOURCE: str | None = None
 
@@ -32,6 +34,29 @@ class DaemonExecResult:
     cleanup_confirmed: bool
 
 
+@dataclass(slots=True)
+class BgReadResult:
+    process_id: str
+    running: bool
+    exit_code: int | None
+    timed_out: bool
+    stopped: bool
+    cursor: int
+    window_start: int
+    dropped: int
+    next_cursor: int
+    missed: int | None
+    output: str
+
+
+@dataclass(slots=True)
+class BgStopResult:
+    process_id: str
+    exit_code: int | None
+    cleanup_confirmed: bool
+    cursor: int
+
+
 class _PendingCall:
     __slots__ = ("on_chunk", "done")
 
@@ -50,7 +75,10 @@ class ContainerDaemonClient:
         self._write_lock = asyncio.Lock()
         self._start_lock = asyncio.Lock()
         self._pending: dict[str, _PendingCall] = {}
-        self._pong: asyncio.Future[None] | None = None
+        self._rpc: dict[str, asyncio.Future[dict]] = {}
+        self._pong: asyncio.Future[str] | None = None
+        self._instance_id: str | None = None
+        self._generation: int = 0
 
     @classmethod
     def for_container(cls, container_name: str) -> "ContainerDaemonClient":
@@ -66,6 +94,10 @@ class ContainerDaemonClient:
     def alive(self) -> bool:
         return (self._process is not None and self._process.returncode is None
                 and self._reader is not None and not self._reader.done())
+
+    @property
+    def instance_id(self) -> str | None:
+        return self._instance_id if self.alive else None
 
     async def ensure_started(self, *, startup_timeout: float = 10.0) -> None:
         if self.alive:
@@ -90,7 +122,9 @@ class ContainerDaemonClient:
             self._reader = asyncio.create_task(self._read_loop(), name="chagent-cmd-daemon-reader")
             try:
                 await self._send({"op": "ping"})
-                await asyncio.wait_for(self._pong, timeout=startup_timeout)
+                daemon_id = await asyncio.wait_for(self._pong, timeout=startup_timeout)
+                self._generation += 1
+                self._instance_id = f"{daemon_id}:{self._generation}:{id(self)}"
             except BaseException as error:
                 await self.close()
                 if isinstance(error, asyncio.CancelledError):
@@ -126,7 +160,16 @@ class ContainerDaemonClient:
                 kind = msg.get("type")
                 if kind == "pong":
                     if self._pong is not None and not self._pong.done():
-                        self._pong.set_result(None)
+                        self._pong.set_result(str(msg.get("daemon_id") or uuid4().hex))
+                    continue
+                req_id = msg.get("req_id")
+                if req_id is not None:
+                    fut = self._rpc.pop(req_id, None)
+                    if fut is not None and not fut.done():
+                        if kind == "bg_error":
+                            fut.set_exception(RuntimeError(msg.get("error", "Background process error")))
+                        else:
+                            fut.set_result(msg)
                     continue
                 inv_id = msg.get("id")
                 pending = self._pending.get(inv_id)
@@ -154,6 +197,10 @@ class ContainerDaemonClient:
             for pending in list(self._pending.values()):
                 if not pending.done.done():
                     pending.done.set_exception(error)
+            for fut in list(self._rpc.values()):
+                if not fut.done():
+                    fut.set_exception(error)
+            self._rpc.clear()
 
     async def run(
         self,
@@ -213,6 +260,112 @@ class ContainerDaemonClient:
         finally:
             self._pending.pop(invocation, None)
 
+    async def _rpc_call(self, payload: dict, *, timeout: float = 15.0) -> dict:
+        await self.ensure_started()
+        req_id = uuid4().hex
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict] = loop.create_future()
+        self._rpc[req_id] = fut
+        try:
+            await self._send({**payload, "req_id": req_id})
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._rpc.pop(req_id, None)
+
+    async def start_bg(
+        self,
+        *,
+        process_id: str,
+        run_id: str,
+        argv: Sequence[str],
+        cwd: str,
+        env: dict[str, str],
+        control: str | None = None,
+        timeout_seconds: float = 600.0,
+        max_output_bytes: int = 1_048_576,
+    ) -> int:
+        payload = {
+            "op": "start_bg",
+            "id": process_id,
+            "run_id": str(run_id),
+            "cwd": cwd,
+            "env": env,
+            "argv": list(argv),
+            "timeout": float(timeout_seconds),
+            "max_output_bytes": int(max_output_bytes),
+        }
+        if control is not None:
+            payload["control"] = control
+        resp = await self._rpc_call(payload)
+        return int(resp["pid"])
+
+    async def read_bg(
+        self,
+        *,
+        process_id: str,
+        run_id: str,
+        since: int = 0,
+        wait_ms: int = 0,
+        max_bytes: int = 65536,
+    ) -> BgReadResult:
+        deadline = monotonic() + max(0, wait_ms) / 1000.0
+        while True:
+            resp = await self._rpc_call({
+                "op": "read_bg",
+                "id": process_id,
+                "run_id": str(run_id),
+                "since": int(since),
+                "max_bytes": int(max_bytes),
+            })
+            raw = base64.b64decode(resp.get("data", ""))
+            result = BgReadResult(
+                process_id=str(resp["id"]),
+                running=bool(resp["running"]),
+                exit_code=resp.get("exit_code"),
+                timed_out=bool(resp.get("timed_out", False)),
+                stopped=bool(resp.get("stopped", False)),
+                cursor=int(resp.get("cursor", 0)),
+                window_start=int(resp.get("window_start", 0)),
+                dropped=int(resp.get("dropped", 0)),
+                next_cursor=int(resp.get("next_cursor", 0)),
+                missed=resp.get("missed"),
+                output=raw.decode("utf-8", errors="replace"),
+            )
+            if raw or not result.running or monotonic() >= deadline:
+                return result
+            await asyncio.sleep(min(0.05, max(0.005, deadline - monotonic())))
+
+    async def stop_bg(self, *, process_id: str, run_id: str) -> BgStopResult:
+        resp = await self._rpc_call({
+            "op": "stop_bg",
+            "id": process_id,
+            "run_id": str(run_id),
+        })
+        return BgStopResult(
+            process_id=str(resp["id"]),
+            exit_code=resp.get("exit_code"),
+            cleanup_confirmed=bool(resp.get("cleanup_confirmed", False)),
+            cursor=int(resp.get("cursor", 0)),
+        )
+
+    async def list_bg(self, *, run_id: str) -> list[dict]:
+        if not self.alive:
+            return []
+        resp = await self._rpc_call({
+            "op": "list_bg",
+            "run_id": str(run_id),
+        }, timeout=10.0)
+        return list(resp.get("processes") or [])
+
+    async def stop_run_bg(self, *, run_id: str) -> tuple[int, bool]:
+        if not self.alive:
+            raise DaemonUnavailableError("Command daemon is not running")
+        resp = await self._rpc_call({
+            "op": "stop_run_bg",
+            "run_id": str(run_id),
+        }, timeout=30.0)
+        return int(resp.get("stopped", 0)), bool(resp.get("cleanup_confirmed", False))
+
     async def _cancel_and_wait(self, invocation: str, pending: _PendingCall) -> None:
         with suppress(DaemonUnavailableError):
             await self._send({"op": "cancel", "id": invocation})
@@ -220,6 +373,7 @@ class ContainerDaemonClient:
             await asyncio.wait_for(asyncio.shield(pending.done), timeout=8.0)
 
     async def _cleanup_dead(self) -> None:
+        self._instance_id = None
         if self._reader is not None:
             self._reader.cancel()
             with suppress(BaseException):

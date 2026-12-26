@@ -57,6 +57,7 @@ env.get("CHAGENT_EVAL_DATABASE_URL") or env.get("CHAGENT_DATABASE_URL")
 | **宿主确定性用例集** | `eval/cases/` | 工具/技能选择与事实契约回归（23 份用例，本机支持 17 份，沙箱可用时 19 份） | 历史验收已跑；P0/M1 后待复跑 |
 | **固定工程任务集 `core-v2`** | `eval/holdouts/core-v2` | 两臂工程能力对照（4 题 × 20 次/臂） | 历史停于 52/160（未知费用停机，`incomplete`）；**当前基线待测** |
 | **Terminal-Bench 题集** | `eval/benchmarks/terminal_bench/` | 外部标准化终端工程基准（66 题） | TB2.2 零付费控制通过；TB2.3 真实单题未收口（见 [benchmarks/terminal-bench.md](benchmarks/terminal-bench.md)） |
+| **M3 真实模型 A/B 验收集** | `eval/results/m3-final-acceptance-20261224/` | M2 (`23abc25`) vs M3 24 题交错配对（48 runs，`deepseek-flash` + 真实 PG/Docker） | 已执行并可复算；P50 下降 17.6%–22.7%（未达 40% 目标），详见目录内 `REPORT.md` |
 | **P5 语义判据与提案门禁** | — | 自动化迭代门禁 | **未实现 / 未启用** |
 
 ---

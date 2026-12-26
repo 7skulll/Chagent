@@ -13,7 +13,7 @@ import sys
 from datetime import datetime, timezone
 from uuid import uuid4, UUID
 
-from chagent.tools.workspace import WorkspaceFS, coordinated
+from chagent.tools.workspace import WorkspaceFS, coordinated, path_coordinated
 from chagent.boundaries import validate_file_identity
 
 
@@ -42,7 +42,7 @@ class FileService(WorkspaceFS):
         self.require_versions = require_versions
         self.versions = versions or {}
 
-    @coordinated
+    @path_coordinated
     def write(self, path, data, *, overwrite=False, expected_hash=None, **kwargs):
         if overwrite and self.require_versions:
             expected = self.versions.get('/'.join(self.parts(path)))
@@ -53,7 +53,7 @@ class FileService(WorkspaceFS):
             expected_hash = expected
         return super().write(path, data, overwrite=overwrite, expected_hash=expected_hash, **kwargs)
 
-    @coordinated
+    @path_coordinated
     def remove(self, path, *, expected_hash=None):
         if self.require_versions:
             expected = self.versions.get('/'.join(self.parts(path)))
@@ -68,7 +68,7 @@ class FileService(WorkspaceFS):
             if expected_hash is not None and sha256(data).hexdigest() != expected_hash:
                 raise FileConflict('File changed since it was read')
             info = self.object_info(parent, name)
-        self.recycle(path, self.token(info))
+        self._recycle_locked(path, self.token(info))
 
     def parts(self, path):
         if not isinstance(path, str) or '\\' in path or '\x00' in path or (Path(path).is_absolute() and not self.allow_absolute):
@@ -158,8 +158,7 @@ class FileService(WorkspaceFS):
                     pass
         return ('.chagent', 'trash')
 
-    @coordinated
-    def recycle(self, path, identity):
+    def _recycle_locked(self, path, identity):
         with self.parent(path) as (parent, name):
             if self.token(self.object_info(parent, name)) != identity:
                 raise FileConflict('目标身份已变化，请刷新')
@@ -178,6 +177,10 @@ class FileService(WorkspaceFS):
                 os.fsync(parent)
                 os.fsync(descriptor)
         return metadata
+
+    @coordinated
+    def recycle(self, path, identity):
+        return self._recycle_locked(path, identity)
 
     @coordinated
     def trash(self):

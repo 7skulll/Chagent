@@ -2,8 +2,9 @@
 
 import asyncio
 from collections.abc import Callable
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass, replace
+import os
 from pathlib import Path
 from time import monotonic_ns, time_ns
 from uuid import UUID
@@ -19,6 +20,84 @@ from chagent.tools.retry import UNKNOWN_OUTCOME_NOTE, annotate as annotate_failu
 from chagent.tools.executor import ToolExecutor
 from chagent.tools.policy import ApprovalPolicy
 from chagent.tools.progress import ProgressGuard, Decision
+from chagent.tools.workspace import WorkspaceFS
+
+
+def _path_write_locks_enabled() -> bool:
+    raw = os.environ.get("CHAGENT_PATH_WRITE_LOCKS", "true").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _batch_tool_commits_enabled() -> bool:
+    raw = os.environ.get("CHAGENT_BATCH_TOOL_COMMITS", "true").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _write_lock_targets(call: ToolCall, tool, workspace: Path) -> tuple[str, ...] | None:
+    """Return sorted canonical relative paths for a non-host mutating tool, or None for exclusive."""
+    if tool is None or not tool.mutates_workspace or tool.requires_host_execution:
+        return None
+    args = call.arguments if isinstance(call.arguments, dict) else {}
+    raw_paths: list[str] = []
+    if call.name == "apply_patch":
+        patch_text = args.get("patch")
+        if not isinstance(patch_text, str) or not patch_text.strip():
+            return None
+        from chagent.tools.patch import DEV_NULL, PatchError, _normalize, parse_patch
+        try:
+            sections = parse_patch(patch_text)
+            for section in sections:
+                if section.old_path != DEV_NULL:
+                    raw_paths.append(_normalize(section.old_path))
+                if section.new_path != DEV_NULL:
+                    raw_paths.append(_normalize(section.new_path))
+        except PatchError:
+            return None
+    else:
+        path = args.get("path")
+        if isinstance(path, str) and path.strip():
+            raw_paths.append(path)
+    if not raw_paths:
+        return None
+    fs = WorkspaceFS(workspace)
+    canonical: set[str] = set()
+    for raw in raw_paths:
+        try:
+            parts = fs.parts(raw)
+        except (ValueError, PermissionError, OSError):
+            return None
+        if not parts:
+            return None
+        canonical.add("/".join(parts))
+    return tuple(sorted(canonical))
+
+
+class _PathLockTable:
+    """Deadlock-free lexicographical per-path async locks within one workspace."""
+
+    def __init__(self) -> None:
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._refs: dict[str, int] = {}
+
+    @asynccontextmanager
+    async def hold(self, paths: tuple[str, ...]):
+        ordered = sorted(set(paths))
+        for path in ordered:
+            self._refs[path] = self._refs.get(path, 0) + 1
+            self._locks.setdefault(path, asyncio.Lock())
+        try:
+            async with AsyncExitStack() as stack:
+                for path in ordered:
+                    await stack.enter_async_context(self._locks[path])
+                yield
+        finally:
+            for path in ordered:
+                remaining = self._refs.get(path, 1) - 1
+                if remaining <= 0:
+                    self._refs.pop(path, None)
+                    self._locks.pop(path, None)
+                else:
+                    self._refs[path] = remaining
 
 
 @dataclass(slots=True)
@@ -42,6 +121,115 @@ class Grant:
 class ToolOutcome:
     result: AgentToolResult
     message: ToolResultMessage
+
+
+class StreamPrefetcher:
+    """Speculatively execute a leading prefix of read-only parallel tool calls during streaming.
+
+    Stops at the first non-parallel, mutating, host-exec, or approval-gated call.
+    Unused or aborted prefetched tasks are always cancelled and awaited so no
+    background work leaks past a truncated stream or cancelled run.
+    """
+
+    def __init__(
+        self,
+        scheduler: "ToolScheduler",
+        *,
+        context: ToolContext,
+        executor: ToolExecutor,
+        translate_workspace: bool = True,
+    ):
+        self.scheduler = scheduler
+        self.context = context
+        self.executor = executor
+        self.translate_workspace = translate_workspace
+        self.signal = asyncio.Event()
+        self.tasks: dict[str, tuple[ToolCall, asyncio.Task[tuple[AgentToolResult, int]]]] = {}
+        self.open = True
+        self._closed = False
+
+    def _eligible(self, call: ToolCall) -> bool:
+        if not call.id or call.id in self.tasks:
+            return False
+        if call.arguments_error or not isinstance(call.arguments, dict):
+            return False
+        tool = self.executor.registry.get(call.name)
+        if tool is None:
+            return False
+        if tool.execution_mode != "parallel" or tool.mutates_workspace or tool.requires_host_execution:
+            return False
+        if self.scheduler.gates is not None:
+            if self.scheduler.gates:
+                return False
+        elif self.scheduler.policy.requires_approval(
+            call.name, call.arguments, sandbox=self.scheduler.sandbox_mode
+        ):
+            return False
+        return True
+
+    def maybe_start(self, call: ToolCall) -> bool:
+        if not self.open or self._closed:
+            return False
+        if not self._eligible(call):
+            self.open = False
+            return False
+        if self.translate_workspace:
+            from chagent.models.outbound import invocation_to_host
+            args = invocation_to_host(call.arguments, self.context.workspace)
+        else:
+            args = dict(call.arguments)
+        host_call = replace(call, arguments=args)
+
+        async def _run() -> tuple[AgentToolResult, int]:
+            started = monotonic_ns()
+            async with self.scheduler._workspace_gate(self.context.workspace, parallel=True):
+                async with self.scheduler._slots:
+                    if self.signal.is_set():
+                        raise asyncio.CancelledError()
+                    result = await self.executor.execute(
+                        host_call, context=self.context, signal=self.signal
+                    )
+            return result, (monotonic_ns() - started) // 1_000_000
+
+        self.tasks[call.id] = (host_call, asyncio.create_task(_run(), name=f"tool-prefetch-{call.id}"))
+        return True
+
+    async def pop_matching(self, call: ToolCall) -> asyncio.Task[tuple[AgentToolResult, int]] | None:
+        entry = self.tasks.pop(call.id, None)
+        if entry is None:
+            return None
+        prefetched_call, task = entry
+        if (
+            prefetched_call.name == call.name
+            and prefetched_call.arguments == call.arguments
+            and prefetched_call.arguments_error == call.arguments_error
+        ):
+            return task
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return None
+
+    async def discard(self, call_id: str) -> None:
+        entry = self.tasks.pop(call_id, None)
+        if entry is not None:
+            _, task = entry
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def cancel(self) -> None:
+        self._closed = True
+        self.open = False
+        self.signal.set()
+        entries = list(self.tasks.values())
+        self.tasks.clear()
+        tasks = [task for _, task in entries]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class _ToolProgress:
@@ -144,9 +332,23 @@ class ToolScheduler:
         # Shared across concurrent sessions owned by this runner.
         self._slots = asyncio.Semaphore(max_concurrency)
         self._gates: dict[Path, _WorkspaceGate] = {}
+        self._path_locks: dict[Path, _PathLockTable] = {}
 
     def release(self, run_id: UUID) -> None:
         self.progress.release(run_id)
+
+    @asynccontextmanager
+    async def _workspace_gate(self, workspace_path: Path, *, parallel: bool):
+        workspace = workspace_path.resolve()
+        gate = self._gates.setdefault(workspace, _WorkspaceGate())
+        gate.users += 1
+        try:
+            async with gate.hold(parallel):
+                yield
+        finally:
+            gate.users -= 1
+            if not gate.users:
+                del self._gates[workspace]
 
     def default_gates(self) -> tuple[ToolGate, ...]:
         """The questions a run asks when approvals are on.
@@ -174,25 +376,50 @@ class ToolScheduler:
         if self.approvals is not None:
             await self.approvals.cancel(run_id)
 
-    def _groups(self, calls, executor):
-        groups = []
+    def _groups(self, calls, executor, workspace: Path | None = None):
+        path_locks = _path_write_locks_enabled() and workspace is not None
+        groups: list[tuple[str, list[int], dict[int, tuple[str, ...]]]] = []
         for index, call in enumerate(calls):
             tool = executor.registry.get(call.name)
-            parallel = tool is not None and tool.execution_mode == "parallel" and not tool.requires_host_execution
-            if parallel and groups and groups[-1][0]:
-                groups[-1][1].append(index)
-            else:
-                groups.append((parallel, [index]))
+            is_parallel_read = (
+                tool is not None
+                and tool.execution_mode == "parallel"
+                and not tool.mutates_workspace
+                and not tool.requires_host_execution
+            )
+            if is_parallel_read:
+                if groups and groups[-1][0] == "parallel_read":
+                    groups[-1][1].append(index)
+                else:
+                    groups.append(("parallel_read", [index], {}))
+                continue
+            targets = _write_lock_targets(call, tool, workspace) if path_locks else None
+            if targets is not None:
+                if groups and groups[-1][0] == "parallel_write":
+                    groups[-1][1].append(index)
+                    groups[-1][2][index] = targets
+                else:
+                    groups.append(("parallel_write", [index], {index: targets}))
+                continue
+            groups.append(("exclusive", [index], {}))
         return groups
 
     async def execute_batch(self, calls: list[ToolCall], *, context: ToolContext, model_call_id: UUID,
                             executor: ToolExecutor,
                             on_committed: Callable[[StoredMessage], None],
-                            budget=None) -> ToolBatchResult:
+                            budget=None,
+                            prefetched: StreamPrefetcher | None = None) -> ToolBatchResult:
         if context.run_id is None or context.session_id is None:
+            if prefetched is not None:
+                await prefetched.cancel()
             raise ValueError("Tool batches require a run and session")
-        identities = await self.runs.queue_tool_calls(context.run_id, model_call_id, calls)
-        attempts = await self.runs.call_attempts(identities)
+        try:
+            identities = await self.runs.queue_tool_calls(context.run_id, model_call_id, calls)
+            attempts = await self.runs.call_attempts(identities)
+        except BaseException:
+            if prefetched is not None:
+                await prefetched.cancel()
+            raise
         signal = asyncio.Event()
         outcomes: dict[int, ToolOutcome] = {}
         committed: dict[int, StoredMessage] = {}
@@ -201,6 +428,7 @@ class ToolScheduler:
         workers: list[asyncio.Task] = []
         commit_task = None
         failure = asyncio.get_running_loop().create_future()
+        batch_commits = _batch_tool_commits_enabled() and hasattr(self.runs, "save_tool_results_batch")
 
         async def commit(index):
             outcome = outcomes[index]
@@ -210,12 +438,43 @@ class ToolScheduler:
             on_committed(record)
             committed[index] = record
 
+        async def commit_chunk(chunk: list[int]):
+            if len(chunk) == 1 or not batch_commits:
+                for index in chunk:
+                    await commit(index)
+                return
+            for index in chunk:
+                attempted.add(index)
+            items = [
+                (identities[index], outcomes[index].result, outcomes[index].message)
+                for index in chunk
+            ]
+            records = await self.runs.save_tool_results_batch(context.run_id, context.session_id, items)
+            for index, record in zip(chunk, records):
+                on_committed(record)
+                committed[index] = record
+
         async def wait_ready(ready):
             await asyncio.wait({ready, failure}, return_when=asyncio.FIRST_COMPLETED)
             if failure.done():
                 raise failure.result()
 
-        async def execute_one(index):
+        async def finish_outcome(index: int, result: AgentToolResult, duration_ms: int) -> None:
+            call = calls[index]
+            result = with_failure(result, attempts.get(identities[index]))
+            grant = grants.get(index)
+            if grant is not None:
+                # The page answered before this call could run, and the
+                # result is the model's only record of that answer.
+                result = with_approval(result, grant, call.name)
+            self.progress.completed(context.run_id, call, executor.registry.get(call.name), result)
+            outcomes[index] = ToolOutcome(result, ToolResultMessage(
+                tool_call_id=call.id, tool_name=call.name, content=result.content,
+                is_error=result.is_error, timestamp=time_ns() // 1_000_000,
+                details=result.details, usage=result.usage,
+                duration_ms=duration_ms))
+
+        async def execute_one(index, *, shield_write: bool = False):
             call = calls[index]
             progress = _ToolProgress(self.runs, context.run_id, call, failure, signal)
             started = monotonic_ns()
@@ -227,30 +486,62 @@ class ToolScheduler:
             if budget is not None:
                 budget.pause()
             try:
-                result = await executor.execute(call, context=context, signal=signal, on_update=progress.publish)
-                result = with_failure(result, attempts.get(identities[index]))
-                grant = grants.get(index)
-                if grant is not None:
-                    # The page answered before this call could run, and the
-                    # result is the model's only record of that answer.
-                    result = with_approval(result, grant, call.name)
-                self.progress.completed(context.run_id, call, executor.registry.get(call.name), result)
-                outcomes[index] = ToolOutcome(result, ToolResultMessage(
-                    tool_call_id=call.id, tool_name=call.name, content=result.content,
-                    is_error=result.is_error, timestamp=time_ns() // 1_000_000,
-                    details=result.details, usage=result.usage,
-                    duration_ms=(monotonic_ns() - started) // 1_000_000))
+                if shield_write:
+                    exec_task = asyncio.create_task(
+                        executor.execute(call, context=context, signal=signal, on_update=progress.publish)
+                    )
+                    try:
+                        result = await asyncio.shield(exec_task)
+                    except asyncio.CancelledError:
+                        # Drain in-flight write before releasing path/workspace locks.
+                        try:
+                            result = await exec_task
+                            await finish_outcome(index, result, (monotonic_ns() - started) // 1_000_000)
+                        except BaseException:
+                            pass
+                        raise
+                else:
+                    result = await executor.execute(call, context=context, signal=signal, on_update=progress.publish)
+                await finish_outcome(index, result, (monotonic_ns() - started) // 1_000_000)
                 await progress.drain()
             finally:
                 if budget is not None:
                     budget.resume()
                 await progress.close()
 
-        async def run_group(parallel, indices):
+        async def consume_prefetched(index: int, task: asyncio.Task[tuple[AgentToolResult, int]]) -> None:
+            if budget is not None:
+                budget.pause()
+            try:
+                result, duration_ms = await task
+                await finish_outcome(index, result, duration_ms)
+            finally:
+                if budget is not None:
+                    budget.resume()
+
+        async def run_group(mode: str, indices: list[int], target_map: dict[int, tuple[str, ...]]):
             nonlocal workers, commit_task
-            width = min(self.max_concurrency, len(indices)) if parallel else 1
+            is_parallel_read = mode == "parallel_read"
+            is_parallel_write = mode == "parallel_write"
+            width = min(self.max_concurrency, len(indices)) if (is_parallel_read or is_parallel_write) else 1
             iterator = iter(indices)
             ready = {index: asyncio.get_running_loop().create_future() for index in indices}
+            # Preserve call_index order for overlapping target paths within one write group.
+            done_events = {index: asyncio.Event() for index in indices} if is_parallel_write else {}
+            deps: dict[int, list[asyncio.Event]] = {}
+            if is_parallel_write:
+                last_for_path: dict[str, asyncio.Event] = {}
+                for idx in indices:
+                    targets = target_map[idx]
+                    seen_ev: set[int] = set()
+                    idx_deps: list[asyncio.Event] = []
+                    for path in targets:
+                        prev = last_for_path.get(path)
+                        if prev is not None and id(prev) not in seen_ev:
+                            seen_ev.add(id(prev))
+                            idx_deps.append(prev)
+                        last_for_path[path] = done_events[idx]
+                    deps[idx] = idx_deps
             # At most width executed-but-uncommitted outcomes: a slow first
             # result cannot cause unbounded buffering behind it.
             window = asyncio.Semaphore(width)
@@ -260,11 +551,27 @@ class ToolScheduler:
                 try:
                     for index in iterator:
                         await window.acquire()
-                        async with self._slots:
+                        try:
                             if signal.is_set():
                                 return
+                            if is_parallel_write and deps.get(index):
+                                for dep in deps[index]:
+                                    if signal.is_set():
+                                        return
+                                    await dep.wait()
+                                if signal.is_set():
+                                    return
                             call = calls[index]
+                            prefetched_task = (
+                                await prefetched.pop_matching(call)
+                                if (prefetched is not None and is_parallel_read)
+                                else None
+                            )
                             if index in refused:
+                                if prefetched_task is not None:
+                                    if not prefetched_task.done():
+                                        prefetched_task.cancel()
+                                    await asyncio.gather(prefetched_task, return_exceptions=True)
                                 # No slot needed for a decision already made; the
                                 # refusal is committed like any other tool error.
                                 outcomes[index] = refused_outcome(call, refused[index])
@@ -277,6 +584,10 @@ class ToolScheduler:
                                     tool_name=call.name,
                                     arguments=call.arguments, cwd=str(context.workspace))
                                 if not spent:
+                                    if prefetched_task is not None:
+                                        if not prefetched_task.done():
+                                            prefetched_task.cancel()
+                                        await asyncio.gather(prefetched_task, return_exceptions=True)
                                     outcomes[index] = refused_outcome(
                                         call, approval_result(STALE, granted.approval_id, "stale"))
                                     ready[index].set_result(None)
@@ -284,6 +595,10 @@ class ToolScheduler:
                             decision: Decision = self.progress.check(
                                 context.run_id, call, executor.registry.get(call.name))
                             if not decision.execute:
+                                if prefetched_task is not None:
+                                    if not prefetched_task.done():
+                                        prefetched_task.cancel()
+                                    await asyncio.gather(prefetched_task, return_exceptions=True)
                                 # Never executed: no tool_started event, and the
                                 # result is committed through the same path as a
                                 # normal tool error so the transcript stays whole.
@@ -294,28 +609,70 @@ class ToolScheduler:
                                     timestamp=time_ns() // 1_000_000, details=decision.result.details))
                                 ready[index].set_result(None)
                                 continue
-                            await self.runs.start_tool_call(context.run_id, model_call_id, call,
-                                                            record_id=identities[index])
-                            await execute_one(index)
-                            ready[index].set_result(None)
+                            if prefetched_task is not None:
+                                # Prefetched task already acquired its own slot & read gate.
+                                try:
+                                    await self.runs.start_tool_call(context.run_id, model_call_id, call,
+                                                                    record_id=identities[index])
+                                    await consume_prefetched(index, prefetched_task)
+                                except BaseException:
+                                    if not prefetched_task.done():
+                                        prefetched_task.cancel()
+                                    await asyncio.gather(prefetched_task, return_exceptions=True)
+                                    raise
+                                ready[index].set_result(None)
+                            elif is_parallel_write:
+                                async with path_table.hold(target_map[index]):
+                                    async with self._slots:
+                                        if signal.is_set():
+                                            return
+                                        await self.runs.start_tool_call(context.run_id, model_call_id, call,
+                                                                        record_id=identities[index])
+                                        await execute_one(index, shield_write=True)
+                                        ready[index].set_result(None)
+                            else:
+                                async with self._slots:
+                                    if signal.is_set():
+                                        return
+                                    await self.runs.start_tool_call(context.run_id, model_call_id, call,
+                                                                    record_id=identities[index])
+                                    tool = executor.registry.get(call.name)
+                                    await execute_one(
+                                        index,
+                                        shield_write=_write_lock_targets(call, tool, workspace) is not None,
+                                    )
+                                    ready[index].set_result(None)
+                        finally:
+                            if is_parallel_write:
+                                done_events[index].set()
                 except BaseException as error:
                     if not failure.done() and not signal.is_set():
                         failure.set_result(error)
 
             workers = [asyncio.create_task(worker(), name=f"tool-worker-{context.run_id}-{i}") for i in range(width)]
             try:
-                for index in indices:
-                    await wait_ready(ready[index])
+                pos = 0
+                while pos < len(indices):
+                    await wait_ready(ready[indices[pos]])
+                    chunk = [indices[pos]]
+                    pos += 1
+                    if batch_commits:
+                        while pos < len(indices) and ready[indices[pos]].done():
+                            chunk.append(indices[pos])
+                            pos += 1
                     # Shield only persistence, not execution. Cancellation waits
                     # for this commit's outcome before attempting cleanup.
-                    commit_task = asyncio.create_task(commit(index))
+                    commit_task = asyncio.create_task(commit_chunk(chunk))
                     await asyncio.shield(commit_task)
                     commit_task = None
-                    window.release()
+                    for _ in chunk:
+                        window.release()
                 await asyncio.gather(*workers)
                 workers = []
             except BaseException:
                 signal.set()
+                if prefetched is not None:
+                    prefetched.signal.set()
                 for task in workers:
                     task.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
@@ -323,15 +680,22 @@ class ToolScheduler:
                     await asyncio.gather(commit_task, return_exceptions=True)
                 # Preserve known finished work even if an earlier call was cancelled.
                 # Never re-execute a tool or retry an uncertain persistence attempt.
-                for index in sorted(outcomes.keys() - attempted):
+                remaining = sorted(outcomes.keys() - attempted)
+                if remaining:
                     try:
-                        await commit(index)
+                        await commit_chunk(remaining)
                     except Exception:
-                        break  # Remaining running rows become unknown in finish().
+                        # Fall back to single commits or leave running rows as unknown in finish().
+                        for index in sorted(outcomes.keys() - attempted):
+                            try:
+                                await commit(index)
+                            except Exception:
+                                break
                 raise
 
         workspace = context.workspace.resolve()
         gate = self._gates.setdefault(workspace, _WorkspaceGate())
+        path_table = self._path_locks.setdefault(workspace, _PathLockTable())
         gate.users += 1
         try:
             # Writes are asked once per model turn, before any group runs: three
@@ -340,21 +704,39 @@ class ToolScheduler:
             batch_refused, batch_grants = await self._ask_writes(
                 calls, context, identities, signal, budget, attempts=attempts)
             asked: set[int] = set(batch_refused) | set(batch_grants)
-            for parallel, indices in self._groups(calls, executor):
+            groups = self._groups(calls, executor, workspace)
+            if prefetched is not None:
+                # Only the leading parallel read group may consume prefetched read-only tasks.
+                leading_ids = (
+                    {calls[i].id for i in groups[0][1]}
+                    if groups and groups[0][0] == "parallel_read"
+                    else set()
+                )
+                for call_id in list(prefetched.tasks):
+                    if call_id not in leading_ids:
+                        await prefetched.discard(call_id)
+            for mode, indices, target_map in groups:
+                is_parallel_read = mode == "parallel_read"
+                if not is_parallel_read and prefetched is not None:
+                    # Release any lingering reader tasks before requesting an exclusive gate.
+                    await prefetched.cancel()
                 # Questions are asked before a slot, the workspace gate or an
                 # execution slot is taken, so an unanswered one blocks only this run.
                 refused, grants = await self._ask(calls, indices, context, executor, identities,
                                                   signal, budget, skip=asked, attempts=attempts)
                 refused = {**batch_refused, **refused}
                 grants = {**batch_grants, **grants}
-                async with gate.hold(parallel):
+                async with gate.hold(is_parallel_read):
                     # Cleanup must finish while still holding the gate: cancelled
                     # read threads may still be accessing this workspace.
-                    await run_group(parallel, indices)
+                    await run_group(mode, indices, target_map)
         finally:
+            if prefetched is not None:
+                await prefetched.cancel()
             gate.users -= 1
             if not gate.users:
                 del self._gates[workspace]
+                self._path_locks.pop(workspace, None)
 
         return ToolBatchResult([outcomes[i].result for i in range(len(calls))],
                                [committed[i].message for i in range(len(calls))], stalled)

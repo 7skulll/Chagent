@@ -372,7 +372,7 @@ async def stop_process(manager: ProcessManager, record: ManagedProcess) -> Agent
 class ProcessTool(AgentTool):
     """Read, feed and stop the processes a run started with ``yield_time_ms``."""
 
-    def __init__(self, manager: ProcessManager, *, allowed_actions=None):
+    def __init__(self, manager: ProcessManager | None, *, allowed_actions=None, sandbox=None):
         self.allowed_actions = tuple(allowed_actions) if allowed_actions is not None else ("list", "read", "write", "stop")
         if not self.allowed_actions or set(self.allowed_actions) - {"list", "read", "write", "stop"}:
             raise ValueError("Invalid process actions")
@@ -404,6 +404,7 @@ class ProcessTool(AgentTool):
             requires_workspace=True, requires_host_execution=True,
         )
         self.manager = manager
+        self.sandbox = sandbox
         if "write" not in self.allowed_actions:
             self.description = "Read output or stop this run's commands. Interactive stdin and EOF are disabled."
             self.parameters["properties"].pop("chars")
@@ -421,8 +422,15 @@ class ProcessTool(AgentTool):
         if action not in self.allowed_actions or ("write" not in self.allowed_actions and ("chars" in params or "close_stdin" in params)):
             raise PermissionError("Process stdin/write/EOF is disabled by host policy")
         if action == "list":
-            return self._list(context.run_id)
-        record = self.manager.get(params["process_id"], context.run_id)
+            return await self._list(context.run_id)
+        process_id = params["process_id"]
+        if self.sandbox is not None and self.sandbox.has_bg_process(process_id, context.run_id):
+            if action == "read":
+                return await self._read_container_bg(process_id, context.run_id, params)
+            if action == "stop":
+                return await self._stop_container_bg(process_id, context.run_id)
+            raise PermissionError("Container background processes do not support stdin writes")
+        record = self.manager.get(process_id, context.run_id) if self.manager is not None else None
         if record is None:
             raise LookupError(self._unknown(context.run_id))
         if action == "read":
@@ -431,19 +439,81 @@ class ProcessTool(AgentTool):
             return await self._write(record, params)
         return await self._stop(record)
 
-    def _list(self, run_id: UUID) -> AgentToolResult:
-        records = self.manager.owned(run_id)
-        if not records:
+    async def _list(self, run_id: UUID) -> AgentToolResult:
+        records = self.manager.owned(run_id) if self.manager is not None else []
+        bg_items = await self.sandbox.sync_bg_for_run(run_id) if self.sandbox is not None else []
+        if not records and not bg_items:
             return AgentToolResult(
                 content=[TextContent("No processes in this run. Start one with "
                                      "exec_command and yield_time_ms.")],
                 details={"processes": []})
         lines = ["Processes in this run:"]
+        snapshots = []
         for record in records:
             lines.append(f"- {record.id} {_status(record)} {monotonic() - record.started:.1f}s "
                          f"cursor={record.cursor} {record.command[:120]}")
+            snapshots.append(record.snapshot())
+        for meta in bg_items:
+            status = "running" if meta.get("running") else f"exited with code {meta.get('exit_code')}"
+            elapsed = monotonic() - float(meta.get("started", monotonic()))
+            lines.append(f"- {meta['process_id']} {status} {elapsed:.1f}s "
+                         f"cursor={meta.get('cursor', 0)} {str(meta.get('command', ''))[:120]}")
+            snapshots.append({
+                "process_id": meta["process_id"], "command": meta.get("command", ""),
+                "cwd": meta.get("cwd", ""), "running": bool(meta.get("running")),
+                "exit_code": meta.get("exit_code"), "cursor": meta.get("cursor", 0),
+                "elapsed_seconds": round(elapsed, 3),
+            })
         return AgentToolResult(content=[TextContent("\n".join(lines))],
-                               details={"processes": [record.snapshot() for record in records]})
+                               details={"processes": snapshots})
+
+    async def _read_container_bg(self, process_id: str, run_id: UUID, params: JsonObject) -> AgentToolResult:
+        since, wait_ms = params.get("since", 0), params.get("wait_ms", 0)
+        res, meta = await self.sandbox.read_bg_in_daemon(process_id, run_id, since=since, wait_ms=wait_ms)
+        text = res.output[:PAGE_CHARS]
+        truncated = len(res.output) > PAGE_CHARS
+        status = "running" if res.running else f"exited with code {res.exit_code}"
+        if res.timed_out:
+            status += " (wall clock expired, group terminated)"
+        elif res.stopped:
+            status += " (stopped by request)"
+        head = [
+            f"Process: {process_id}",
+            f"Command: {str(meta.get('command', ''))[:200]}",
+            f"Status: {status}",
+        ]
+        if res.missed is not None:
+            head.append(f"Gap: output before cursor {res.missed} was dropped")
+        if text:
+            head.append(f"Output from cursor {max(since, res.window_start)}:")
+        else:
+            head.append("No new output" + (" yet; read again with wait_ms to block." if res.running else "."))
+        head.append(f"Next since: {res.next_cursor}" + (" (more is already available)" if truncated else ""))
+        return AgentToolResult(
+            content=[TextContent("\n".join(head) + ("\n\n" + text if text else ""))],
+            details={
+                "process_id": process_id, "command": meta.get("command", ""), "cwd": meta.get("cwd", ""),
+                "running": res.running, "exit_code": res.exit_code,
+                "cursor": res.cursor, "dropped": res.dropped,
+                "timed_out": res.timed_out, "stopped": res.stopped,
+                "since": since, "next_since": res.next_cursor,
+                "truncated": truncated, "output": text,
+            },
+        )
+
+    async def _stop_container_bg(self, process_id: str, run_id: UUID) -> AgentToolResult:
+        res, meta = await self.sandbox.stop_bg_in_daemon(process_id, run_id)
+        return AgentToolResult(
+            content=[TextContent(
+                f"Stopped {process_id}; exit code {res.exit_code}. "
+                f"{res.cursor} bytes produced in total."
+            )],
+            details={
+                "process_id": process_id, "command": meta.get("command", ""), "cwd": meta.get("cwd", ""),
+                "running": False, "exit_code": res.exit_code, "cursor": res.cursor,
+                "stopped": True, "cleanup_confirmed": res.cleanup_confirmed,
+            },
+        )
 
     async def _read(self, record: ManagedProcess, params: JsonObject) -> AgentToolResult:
         return await read_process(record, params)
@@ -481,7 +551,9 @@ class ProcessTool(AgentTool):
         return await stop_process(self.manager, record)
 
     def _unknown(self, run_id: UUID) -> str:
-        known = [record.id for record in self.manager.owned(run_id)]
+        known = [record.id for record in (self.manager.owned(run_id) if self.manager is not None else [])]
+        if self.sandbox is not None:
+            known.extend(meta["process_id"] for meta in self.sandbox.list_bg_for_run(run_id))
         listed = ", ".join(known) if known else "none"
         return (f"No process with that id in this run (known: {listed}). Ids are only valid "
                 "for the run that started them and do not survive a restart.")

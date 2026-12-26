@@ -428,31 +428,48 @@ class RunRepository:
         self, run_id: UUID, session_id: UUID, record_id: UUID,
         result: AgentToolResult, message: ToolResultMessage,
     ) -> StoredMessage:
+        records = await self.save_tool_results_batch(
+            run_id, session_id, [(record_id, result, message)],
+        )
+        return records[0]
+
+    async def save_tool_results_batch(
+        self, run_id: UUID, session_id: UUID,
+        items: list[tuple[UUID, AgentToolResult, ToolResultMessage]],
+    ) -> list[StoredMessage]:
+        """Commit one or more ready tool results in input order inside one transaction."""
+        if not items:
+            return []
         await self.flush_events(run_id)
+        records: list[StoredMessage] = []
         async with self.database.transaction() as connection:
             await self.check_owner(connection, run_id)
-            text = "\n".join(block.text for block in message.content if hasattr(block, "text"))
-            if len(text.encode("utf-8")) > self.inline_bytes:
-                details = result.details if isinstance(result.details, dict) else {}
-                message.artifact = await ArtifactRepository(self.database).create(
-                    connection, session_id=session_id, run_id=run_id, tool_record_id=record_id, text=text,
-                    source_truncated=bool(details.get("truncated") or details.get("output_truncated")),
+            events: list[EventItem] = []
+            artifacts = ArtifactRepository(self.database)
+            for record_id, result, message in items:
+                text = "\n".join(block.text for block in message.content if hasattr(block, "text"))
+                if len(text.encode("utf-8")) > self.inline_bytes:
+                    details = result.details if isinstance(result.details, dict) else {}
+                    message.artifact = await artifacts.create(
+                        connection, session_id=session_id, run_id=run_id, tool_record_id=record_id, text=text,
+                        source_truncated=bool(details.get("truncated") or details.get("output_truncated")),
+                    )
+                await connection.execute(
+                    "UPDATE tool_calls SET status = %s, result = %s, ended_at = now() "
+                    "WHERE id = %s AND run_id = %s",
+                    ("unknown" if result.outcome_unknown else "failed" if result.is_error else "completed",
+                     Jsonb(postgres_json_safe(asdict(result))), record_id, run_id),
                 )
-            await connection.execute(
-                "UPDATE tool_calls SET status = %s, result = %s, ended_at = now() "
-                "WHERE id = %s AND run_id = %s",
-                ("unknown" if result.outcome_unknown else "failed" if result.is_error else "completed",
-                 Jsonb(postgres_json_safe(asdict(result))), record_id, run_id),
-            )
-            record = await self._message(connection, session_id, run_id, message)
-            await self._event(connection, run_id, "tool_completed", {
-                "tool_call_id": message.tool_call_id, "tool_record_id": str(record_id),
-                "is_error": message.is_error,
-                "outcome_unknown": result.outcome_unknown,
-                "artifact_id": message.artifact.id if message.artifact else None,
-            }, locked=True)
+                records.append(await self._message(connection, session_id, run_id, message))
+                events.append(("tool_completed", {
+                    "tool_call_id": message.tool_call_id, "tool_record_id": str(record_id),
+                    "is_error": message.is_error,
+                    "outcome_unknown": result.outcome_unknown,
+                    "artifact_id": message.artifact.id if message.artifact else None,
+                }))
+            await self._insert_events(connection, run_id, events)
         self.notifications.notify(run_id)
-        return record
+        return records
 
     async def finish(self, run_id: UUID, status: RunStatus, error: str | None = None, *,
                      end_reason: RunEndReason | None = None, on_completed=None) -> None:

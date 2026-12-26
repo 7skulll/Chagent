@@ -140,3 +140,26 @@ env -u NODE_OPTIONS CHAGENT_TEST_DATABASE_URL=postgresql:///chagent PYTHONPATH=s
 2. **专项测试通过**：对应新增/受影响模块单元测试通过（须列明用例文件与通过数）。
 3. **完整回归通过**：全量 `unittest` 通过（须明确给出 `运行/通过/跳过/失败` 数量及是否启用了 PostgreSQL/Docker）。
 4. **真实模型验证通过**：在真实模型供应商与真实目标环境（本机/Docker）下完成独立验证并留存可复算证据。
+
+### M3 执行效率与并发控制专项
+
+```bash
+# L1 离线 + L2 真实 PostgreSQL（启用本地 PostgreSQL 时一并验证事务批量提交、reap_expired 与 recovery_note）
+CHAGENT_TEST_DATABASE_URL=postgresql:///chagent PYTHONPATH=src .venv/bin/python -m unittest \
+  tests/test_m3_path_locks_batch.py \
+  tests/test_m3_manifest.py \
+  tests/test_m3_prefetch.py \
+  tests/test_m3_container_bg.py \
+  tests/test_scheduler.py \
+  tests/test_write_approval.py \
+  tests/test_approval_flow.py \
+  tests/test_recovery.py -v
+```
+
+覆盖范围：
+- **M3-1（流式预取）**：首段只读预执行与写屏障截止、非法 `arguments_error` 拒绝预取、最终参数漂移丢弃、流中取消 / `DoneEvent` 后入库前取消 / 预取完成后消费前取消 / `queue_tool_calls` 与 `manifest_before` 失败零泄漏清理，以及 `tool_calls.status='running'` 正式取消转 `unknown`（开启与关闭开关双模式 3×3 验证；注：Anthropic 适配器在 `content_block_stop` 流中即时触发，OpenAI Chat 适配器在 `finish_reason` 后与 DB 落库并行）。
+- **M3-2（端到端路径级写锁与批量 DB 提交）**：基于 `threading.Barrier` 的真实 `WriteFileTool`/`EditFileTool`/`ApplyPatchTool` 并发写验证、同路径 `call_index` 串行与版本冲突、与 `FileService.rename` 互斥、`WriteGate` 批量审批与逐调用核销、取消 `shield` 排空、批量提交失败不重放及真实 PostgreSQL 事务回滚与 `reap_expired` 恢复。
+- **M3-3（增量/异步清单）**：增删改与全量扫描一致性、真实 `ApplyPatchTool` 删除（含 `.chagent/trash/<uuid>/{metadata.json,payload}` 回收站副作用）与部分提交失败回退全量扫描、越界/符号链接/超限安全回退、哈希期间文件并发修改不污染 `ManifestCache`、只读 run 跳过二次全树扫描与命令 run 强制全量扫描。
+- **M3-4（容器内后台进程与异常恢复）**：`start_bg`/`list_bg`/`read_bg`/`stop_bg`/`stop_run_bg`、每后台进程独立 `command_worker` Linux subreaper 回收独立会话及多层后代进程、daemon 实例 generation 识别、容器 epoch 隔离过期回调、保守 Docker 容器存在性判定（`EXISTS`/`ABSENT`/`UNKNOWN`，`UNKNOWN` 永不解除 `cleanup_pending`）、清理失败释放已终止 run 活动租约并保持 `cleanup_pending` 持久化与阻止复用、显式 `rebuild_container()` 与空闲回收 `reap_idle_containers()` 恢复（重建后校验容器 ID 变化）、自然退出释放配额与 `CHAGENT_MAX_PROCESSES`/`CHAGENT_PROCESS_TIMEOUT` 生效、收尾先于最终清单与网络审计。
+- **真实 Docker L3（`tests/test_m3_docker_bg.py` + `test_container_policy` + `test_task_runner` + `test_container_trial`）**：已在本机 Docker 29.4.1 + `chagent:local` 镜像 + 隔离 PostgreSQL 下实测全部通过（M3 23 文件专项 269/269 零跳过、L3 53/53 零跳过、L1+L2 全量 1709 运行/1614 通过/95 仅 Docker 跳过/0 失败）。
+- **真实模型两臂性能对照（A/B）**：已在 `deepseek-flash` + 真实 PostgreSQL + 真实 Docker `chagent:local` 下完成 24 题交错配对（48 runs，总费用 \$0.8533），产物与可复算脚本位于 `eval/results/m3-final-acceptance-20261224/`。工程功能正式验收通过；端到端 P50 相对 M2 (`23abc25`) 下降 17.6%（全量成功）/ 22.7%（21 对双成功），未达 40% 规划目标（主因模型思考耗时占端到端 ~90% 及 OpenAI Chat 适配器在流尾发射 `ToolCallEndEvent`）。

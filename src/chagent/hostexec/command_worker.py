@@ -106,8 +106,6 @@ def main():
         if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
             raise OSError(ctypes.get_errno(), 'cannot enable subreaper')
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if (folder / 'cancel').exists():
-            return
         state = {'pid': os.getpid(), 'start': identity(os.getpid())[0], 'phase': 'running'}
 
         def save():
@@ -115,12 +113,17 @@ def main():
             tmp.write_text(json.dumps(state))
             tmp.replace(state_path)
 
+        if (folder / 'cancel').exists():
+            state.update(phase='done', exit_code=143, timed_out=False, cancelled=True)
+            save()
+            return
         save()
         timeout = float(sys.argv[3])
         child = subprocess.Popen(sys.argv[4:], start_new_session=True)
         fcntl.flock(lock, fcntl.LOCK_UN)
         deadline = time.monotonic() + timeout
         expired = False
+        code = None
         try:
             while child.poll() is None and not stopped:
                 remaining = deadline - time.monotonic()
@@ -131,9 +134,11 @@ def main():
                     child.wait(timeout=min(0.1, remaining))
                 except subprocess.TimeoutExpired:
                     pass
+            code = child.poll()
         finally:
             terminate_children()
-        code = child.poll()
+        if code is None:
+            code = child.poll()
         state.update(phase='done', exit_code=code, timed_out=expired, cancelled=stopped)
         save()
         sys.exit(124 if expired else 143 if stopped else code if code is not None and code >= 0 else 1)

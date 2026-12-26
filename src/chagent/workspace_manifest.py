@@ -71,6 +71,11 @@ class ManifestCache:
             for path in [known for known in self._entries if known not in seen]:
                 del self._entries[path]
 
+    def forget(self, path: str) -> None:
+        """Remove a single deleted or replaced path from the cache."""
+        with self._lock:
+            self._entries.pop(path, None)
+
 
 class _NotRegular(Exception):
     """A path stopped being a regular file between listing and opening."""
@@ -244,6 +249,121 @@ def snapshot(root: Path, cache: ManifestCache | None = None) -> dict:
         cache.retain(seen)
     return {"files": entries, "complete": complete, "issues": issues,
             "skipped_symlinks": skipped_symlinks}
+
+
+def snapshot_incremental(
+    root: Path,
+    before: dict,
+    changed_paths,
+    cache: ManifestCache | None = None,
+) -> dict:
+    """Update a complete ``before`` inventory for a known set of touched file paths.
+
+    Falls back to a full :func:`snapshot` whenever ``before`` is incomplete, any
+    candidate path cannot be safely resolved inside ``root``, or a touched path
+    is a directory / cannot be hashed cleanly.
+    """
+    root = Path(root)
+    if not before.get("complete"):
+        return snapshot(root, cache)
+
+    resolved_root = root.resolve()
+    normalized: list[str] = []
+    seen_targets: set[str] = set()
+    for raw in changed_paths:
+        if not isinstance(raw, str) or not raw.strip():
+            return snapshot(root, cache)
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            try:
+                rel = candidate.relative_to(root)
+            except ValueError:
+                try:
+                    rel = candidate.resolve(strict=False).relative_to(resolved_root)
+                except ValueError:
+                    return snapshot(root, cache)
+        else:
+            rel = candidate
+        if ".." in rel.parts or not rel.parts:
+            return snapshot(root, cache)
+        rel_posix = rel.as_posix()
+        if rel_posix in {".", ""}:
+            return snapshot(root, cache)
+        if rel_posix not in seen_targets:
+            seen_targets.add(rel_posix)
+            normalized.append(rel_posix)
+
+    if not normalized:
+        return {
+            "files": list(before["files"]),
+            "complete": True,
+            "issues": [],
+            "skipped_symlinks": before.get("skipped_symlinks", 0),
+        }
+
+    entries_by_path: dict[str, dict] = {item["path"]: item for item in before["files"]}
+    cache_updates: list[tuple[str, tuple, str]] = []
+    cache_forgets: list[str] = []
+    for rel_posix in normalized:
+        path = root / rel_posix
+        # Refuse symlink traversal on any parent component inside root.
+        cur = root
+        for part in Path(rel_posix).parts[:-1]:
+            cur = cur / part
+            try:
+                if cur.is_symlink():
+                    return snapshot(root, cache)
+            except OSError:
+                return snapshot(root, cache)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            entries_by_path.pop(rel_posix, None)
+            cache_forgets.append(rel_posix)
+            continue
+        except OSError:
+            return snapshot(root, cache)
+        if stat.S_ISLNK(info.st_mode):
+            entries_by_path.pop(rel_posix, None)
+            cache_forgets.append(rel_posix)
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            return snapshot(root, cache)
+        before_meta = _metadata(info)
+        digest, problem = _hash_one(path)
+        if digest is None or problem is not None:
+            if cache is not None:
+                cache.forget(rel_posix)
+            return snapshot(root, cache)
+        try:
+            current = path.lstat()
+        except OSError:
+            if cache is not None:
+                cache.forget(rel_posix)
+            return snapshot(root, cache)
+        if not stat.S_ISREG(current.st_mode) or _metadata(current) != before_meta:
+            # File changed, was replaced, or changed type during hashing: never
+            # cache an unverified (metadata, digest) pair; fall back safely.
+            if cache is not None:
+                cache.forget(rel_posix)
+            return snapshot(root, cache)
+        entries_by_path[rel_posix] = {"path": rel_posix, "size": current.st_size, "sha256": digest}
+        cache_updates.append((rel_posix, before_meta, digest))
+
+    entries = [entries_by_path[key] for key in sorted(entries_by_path)]
+    if len(entries) > MAX_FILES or sum(item["size"] for item in entries) > MAX_HASH_BYTES:
+        return snapshot(root, cache)
+    if cache is not None:
+        for rel_posix in cache_forgets:
+            cache.forget(rel_posix)
+        for rel_posix, metadata, digest in cache_updates:
+            cache.remember(rel_posix, metadata, digest)
+    return {
+        "files": entries,
+        "complete": True,
+        "issues": [],
+        "skipped_symlinks": before.get("skipped_symlinks", 0),
+    }
 
 
 def diff(before: dict, after: dict) -> dict:

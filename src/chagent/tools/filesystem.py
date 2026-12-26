@@ -74,10 +74,19 @@ class FileTool(AgentTool):
         # process, and the tool timeout itself, which can only fire at an
         # await point. Serialisation between writes is the scheduler's job, not
         # the loop's: one workspace gate admits a single writer at a time.
+        lock_targets = None if self.read_only else self._lock_targets(filesystem, params)
+
         def coordinated_handle():
             if self.read_only:
                 return self.handle(filesystem, params)
-            from chagent.tools.workspace import workspace_lock
+            from chagent.tools.workspace import (
+                _path_write_locks_enabled,
+                workspace_lock,
+                workspace_paths_lock,
+            )
+            if lock_targets is not None and _path_write_locks_enabled():
+                with workspace_paths_lock(filesystem.root, lock_targets):
+                    return self.handle(filesystem, params)
             with workspace_lock(filesystem.root):
                 return self.handle(filesystem, params)
         task = asyncio.create_task(asyncio.to_thread(coordinated_handle))
@@ -105,6 +114,41 @@ class FileTool(AgentTool):
             details["bookkeeping_error"] = type(error).__name__
             result.details = details
         return result
+
+    def _lock_targets(self, filesystem: WorkspaceFS, params: JsonObject) -> tuple[str, ...] | None:
+        """Canonical sorted relative paths mutated by this call, or None for exclusive lock."""
+        raw_paths: list[str] = []
+        if self.name == "apply_patch":
+            patch_text = params.get("patch")
+            if not isinstance(patch_text, str) or not patch_text.strip():
+                return None
+            from chagent.tools.patch import DEV_NULL, PatchError, _normalize, parse_patch
+            try:
+                for section in parse_patch(patch_text):
+                    if section.old_path != DEV_NULL:
+                        raw_paths.append(_normalize(section.old_path))
+                    if section.new_path != DEV_NULL:
+                        raw_paths.append(_normalize(section.new_path))
+            except PatchError:
+                return None
+        elif self.name in {"write_file", "edit_file", "create_file"}:
+            path = params.get("path")
+            if isinstance(path, str) and path.strip():
+                raw_paths.append(path)
+        else:
+            return None
+        if not raw_paths:
+            return None
+        canonical: set[str] = set()
+        for raw in raw_paths:
+            try:
+                parts = filesystem.parts(raw)
+            except (ValueError, PermissionError, OSError):
+                return None
+            if not parts:
+                return None
+            canonical.add("/".join(parts))
+        return tuple(sorted(canonical))
 
     def _update_file_versions(self, result: AgentToolResult, filesystem: WorkspaceFS,
                               params: JsonObject, context: ToolContext) -> None:

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from uuid import UUID
 
 
@@ -27,15 +28,19 @@ class FileVersionTracker:
     """
 
     digests: dict[str, str] = field(default_factory=dict)
+    _lock: Lock = field(default_factory=Lock, repr=False, compare=False)
 
     def record(self, relative_path: str, digest: str) -> None:
-        self.digests[relative_path] = digest
+        with self._lock:
+            self.digests[relative_path] = digest
 
     def forget(self, relative_path: str) -> None:
-        self.digests.pop(relative_path, None)
+        with self._lock:
+            self.digests.pop(relative_path, None)
 
     def get(self, relative_path: str) -> str | None:
-        return self.digests.get(relative_path)
+        with self._lock:
+            return self.digests.get(relative_path)
 
 
 #: Backward-compatible alias.
